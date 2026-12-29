@@ -7,6 +7,8 @@ DEFAULT_CONFIG = {
     "download_dir": str(Path.home() / "Downloads"),
     "quality": "best",
     "ffmpeg": None,
+    "music_source": "netease",
+    "music_quality": "best",
 }
 
 

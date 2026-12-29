@@ -60,21 +60,10 @@ from .errors import (
     EXIT_NOT_FOUND,
     EXIT_USAGE,
 )
+from .music.commands import add_music_parser
+from .output import Progress, emit, emit_line, log
 
 QUALITY_DEFAULT_HELP = "best 或清晰度码/别名，如 80、1080p、4k"
-
-
-def emit(obj):
-    print(json.dumps(obj, ensure_ascii=False, indent=2))
-
-
-def emit_line(obj):
-    print(json.dumps(obj, ensure_ascii=False), flush=True)
-
-
-def log(message, quiet=False):
-    if not quiet:
-        print(message, file=sys.stderr)
 
 
 class JsonArgumentParser(argparse.ArgumentParser):
@@ -85,43 +74,6 @@ class JsonArgumentParser(argparse.ArgumentParser):
         }
         print(json.dumps(payload, ensure_ascii=False))
         self.exit(EXIT_USAGE)
-
-
-class Progress:
-    def __init__(self, quiet=False):
-        self.quiet = quiet
-        self.tty = sys.stderr.isatty()
-        self.values = {}
-        self.last_emit = 0.0
-        self.finished = False
-
-    def update(self, key, percent):
-        self.values[key] = int(percent)
-        if self.quiet:
-            return
-        now = time.monotonic()
-        if now - self.last_emit < 0.3:
-            return
-        self.last_emit = now
-        self._write()
-
-    def _write(self):
-        parts = " ".join(f"{k} {v}%" for k, v in self.values.items())
-        if self.tty:
-            sys.stderr.write(f"\r{parts}")
-        else:
-            sys.stderr.write(f"progress: {parts}\n")
-        sys.stderr.flush()
-
-    def finish(self):
-        if self.finished:
-            return
-        self.finished = True
-        if not self.quiet and self.values:
-            self._write()
-            if self.tty:
-                sys.stderr.write("\n")
-            sys.stderr.flush()
 
 
 def _wrap_network_error(func_name="请求"):
@@ -592,7 +544,7 @@ async def cmd_auth_logout(args):
 
 # ---------- config ----------
 
-CONFIG_KEYS = ("download_dir", "quality", "ffmpeg")
+CONFIG_KEYS = ("download_dir", "quality", "ffmpeg", "music_source", "music_quality")
 
 
 async def cmd_config_get(args):
@@ -631,6 +583,17 @@ async def cmd_config_set(args):
         value = text
     elif args.key == "ffmpeg":
         value = value.strip() or None
+    elif args.key == "music_source":
+        from .music import available_providers, get_provider
+        get_provider(value)
+        value = value.strip().lower()
+        if value not in available_providers():
+            raise CliError("INVALID_INPUT", f"不支持的音源: {value}", EXIT_USAGE,
+                           hint=f"可用音源: {', '.join(available_providers())}")
+    elif args.key == "music_quality":
+        from .music.base import parse_quality
+        parse_quality(value)
+        value = str(value).strip()
     cfg = load_config()
     cfg[args.key] = value
     path = save_config(cfg)
@@ -649,19 +612,23 @@ async def cmd_doctor(args):
         "detail": sys.version.split()[0],
     })
 
-    for module, required in (("aiohttp", True), ("qrcode", True)):
+    for module, package, required in (
+        ("aiohttp", "aiohttp", True),
+        ("qrcode", "qrcode", True),
+        ("Crypto", "pycryptodome", True),
+    ):
         try:
             m = __import__(module)
             try:
                 from importlib.metadata import version as _pkg_version
-                version = _pkg_version(module)
+                version = _pkg_version(package)
             except Exception:  # noqa: BLE001
                 version = getattr(m, "__version__", "unknown")
-            checks.append({"name": module, "ok": True, "required": required, "detail": version})
+            checks.append({"name": package, "ok": True, "required": required, "detail": version})
         except ImportError:
             checks.append({
-                "name": module, "ok": False, "required": required,
-                "detail": f"未安装，执行 `pip install {module}`",
+                "name": package, "ok": False, "required": required,
+                "detail": f"未安装，执行 `pip install {package}`",
             })
 
     cfg = load_config()
@@ -771,6 +738,8 @@ def build_parser():
     p_dl.add_argument("--quiet", action="store_true", help="不输出进度日志")
     p_dl.add_argument("--ffmpeg", default=None, help="指定 ffmpeg 可执行文件路径")
     p_dl.set_defaults(func=cmd_download)
+
+    add_music_parser(sub)
 
     p_auth = sub.add_parser("auth", help="登录态管理")
     auth_sub = p_auth.add_subparsers(dest="auth_command", required=True, parser_class=JsonArgumentParser)

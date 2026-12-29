@@ -3,7 +3,7 @@
 安装（在仓库根目录执行，会生成 `bili` 命令）：
 
 ```bash
-pip install -e .        # 依赖 aiohttp + qrcode（见 cli/requirements.txt）
+pip install -e .        # 依赖 aiohttp + qrcode + pycryptodome（见 cli/requirements.txt）
 bili --help
 ```
 
@@ -22,6 +22,13 @@ bili subtitle <url|bv|av> [--page N] [--lang zh-CN|ai-zh|en-US] [--format txt|sr
                            [-o FILE] [--list] [--force]
 bili download <url|bv|av> [--page N] [--quality best|80|1080p|4k]
                 [--audio-only] [-o DIR|FILE] [--force] [--dry-run] [--quiet]
+bili music search <关键词> [--page N] [--limit 20] [--source netease]
+bili music info <id|url> [--source netease]
+bili music download <id|url> [--quality best|128|192|320|flac]
+                         [-o DIR|FILE] [--force] [--dry-run] [--quiet]
+bili music auth login [--json] [--timeout 180] [--qr-png PATH]
+bili music auth status
+bili music auth logout
 bili auth login [--json] [--timeout 180] [--qr-png PATH]
 bili auth status
 bili auth logout
@@ -74,6 +81,29 @@ bili subtitle BV1GJ411x7h7 -o subs/                  # 写入文件，结果返�
 默认语言优先级 `zh-CN → zh-Hans → zh-Hant → ai-zh → 其他中文 → en-US → 任意`；AI 字幕通常需要登录后才可见。
 未指定 `-o` 时按格式内联返回：txt → `text`，srt → `content`，json → `segments`。
 
+## 音乐（网易云）
+
+```bash
+bili music search "平凡之路 朴树" --limit 5     # 搜索歌曲，返回 id 列表
+bili music info 28815250                        # 歌曲信息与可用音质
+bili music download 28815250 --quality 320      # 下载最高可用/指定音质
+bili music download "https://music.163.com/song?id=28815250" -o ~/Music
+bili music auth login                           # 网易云 App 扫码登录（VIP/高音质）
+bili music auth status
+bili music auth logout
+```
+
+- 输入：歌曲 id、`netease:<id>`，或 `music.163.com` / `y.music.163.com` 歌曲链接；只在本地解析 id，不请求任意 URL。
+- 音质：`best`（默认，最高可用）、`128`（标准）、`192`（较高）、`320`（极高）、`flac`（无损）；别名 `standard/higher/exhigh/lossless`。
+- 下载文件名 `{歌手} - {歌名}.{ext}`，默认保存到 `download_dir`；`--dry-run` 只解析不下载；已存在需 `--force`。
+- 未登录时仅部分免费歌曲可播放；需要登录或 VIP 时返回 `VIP_REQUIRED`（退出码 3），提示运行 `bili music auth login`。
+- 扫码登录使用 eapi 协议，终端打印 ASCII 二维码并保存 `%APPDATA%/bili-cli/music/netease_login_qr.png`（可用 `--qr-png` 指定）；
+  `--json` 以 NDJSON 输出 `qr` / `scanned` / `success` 事件。Cookie 单独保存在 `%APPDATA%/bili-cli/music/netease_cookies.json`，
+  与 B 站 Cookie 隔离；可用 `NETEASE_COOKIE_FILE` 指定路径，`NETEASE_COOKIE="MUSIC_U=...; __csrf=..."` 直接传入。
+  若扫码仍返回 `8821`（行为验证），可换网络重试，或在浏览器登录 music.163.com 后通过 `NETEASE_COOKIE` 导入 Cookie。
+- 返回：搜索/详情/下载均为 JSON；搜索 `results[]` 含 `id`、`title`、`artists`、`artist_names`、`album`、`cover`、`duration`、`duration_text`、`fee`、`vip`、`url`；下载结果含 `file`、`size`、`quality`（`code`/`bitrate`/`level`/`name`/`ext`）、`elapsed`。
+- 风控/限流（HTTP 403/412/429、非 JSON 响应、API `-447/-460/-462`，以及扫码登录 `8821` 行为验证）映射为 `RISK_CONTROL`（退出码 5）。
+
 ## 输出
 
 成功：
@@ -98,16 +128,20 @@ bili subtitle BV1GJ411x7h7 -o subs/                  # 写入文件，结果返�
 | 1 | 一般错误 / 文件已存在 / `doctor` 自检未通过 |
 | 2 | 参数错误 |
 | 3 | 需要登录 / 登录失效 / 二维码超时或过期 |
-| 4 | 视频不存在、清晰度不可用 |
-| 5 | 网络或 B 站 API 错误（含 `RISK_CONTROL` 风控） |
+| 4 | 视频/歌曲不存在、清晰度或音质不可用 |
+| 5 | 网络或 API 错误（含 `RISK_CONTROL` 风控/限流） |
 | 6 | 下载/合并失败 |
 
-B 站风控（HTTP 412、非 JSON 的 HTML 拦截页、API `code=-352/-412`）会映射为
+B 站或网易云风控（HTTP 412/403/429、非 JSON 的 HTML 拦截页、API 风控码）会映射为
 `error.code = "RISK_CONTROL"`，`error.hint` 提示先登录或更换网络/出口 IP，退出码 5。
+
+音乐相关错误码：`MUSIC_NOT_FOUND`（4）、`NO_STREAM_URL`（4）、`QUALITY_UNAVAILABLE`（4）、
+`VIP_REQUIRED`（3）、`MUSIC_API_ERROR`（5）。
 
 ## 配置
 
-`config set` 支持：`download_dir`（默认 `~/Downloads`）、`quality`（默认 `best`）、`ffmpeg`（默认按 `FFMPEG_PATH` → `PATH` → 仓库内 `ffmpeg.exe` 查找）。
+`config set` 支持：`download_dir`（默认 `~/Downloads`）、`quality`（默认 `best`）、`ffmpeg`（默认按 `FFMPEG_PATH` → `PATH` → 仓库内 `ffmpeg.exe` 查找）、
+`music_source`（默认 `netease`）、`music_quality`（默认 `best`）。
 
 ## 给 LLM 的工具描述（可直接粘贴）
 
@@ -120,6 +154,11 @@ bili：Bilibili 视频搜索、信息、字幕与下载 CLI，输出 JSON（也�
   返回 JSON 的 text/content/segments 或 file 路径；先 --list 查看可用语言。
 - 下载视频（默认最高可用清晰度）：bili download "<url|BV>" --quality best -o "<dir>"
 - 仅下载音频：bili download "<url|BV>" --audio-only -o "<dir>"
+- 网易云音乐搜索：bili music search "<关键词>" [--limit 20]，用 results[].id 调用 info/download
+- 网易云歌曲信息：bili music info "<id|url>"
+- 下载网易云歌曲：bili music download "<id|url>" [--quality best|128|192|320|flac] -o "<dir>"
+  需要网易云登录时：bili music auth login --json，读取 event=qr 的 url/qr_png 让用户用网易云 App 扫码，
+  等待 event=success 后重试；VIP 歌曲返回 error.code=VIP_REQUIRED（退出码 3）。
 - 需要登录时先运行：bili auth login --json，读取 event=qr 的 url/qr_png/qr_file 让用户扫码，
   等待 event=success 后重试。
 读取 stdout JSON 的 ok/file/error；退出码见 cli/README.md。失败时根据 error.hint 处理；

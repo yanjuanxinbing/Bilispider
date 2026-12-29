@@ -10,6 +10,7 @@ requires-python = ">=3.10"
 dependencies = [
     "aiohttp>=3.9",
     "qrcode[pil]>=7.4",
+    "pycryptodome>=3.20",
 ]
 
 [project.scripts]
@@ -17,4 +18,4 @@ bili = "cli.cli:main"
 
 [tool.setuptools]
 py-modules = ["downloader"]
-packages = ["cli"]
+packages = ["cli", "cli.music"]

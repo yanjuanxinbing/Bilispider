@@ -3,7 +3,7 @@
 Bilibili 视频/音频下载工具，包含两种用法：
 
 - **桌面版**：Electron 内嵌 B 站页面并注入下载按钮，适合日常手动使用。
-- **CLI 版**：命令行工具，输出 JSON，面向 AI Agent 自动化调用。
+- **CLI 版**：命令行工具，输出 JSON，面向 AI Agent 自动化调用；除 B 站视频/音频/字幕外，也支持网易云音乐搜索与下载。
 
 两者共用同一份下载核心 [downloader.py](downloader.py)。
 
@@ -21,7 +21,7 @@ package.json             Electron 依赖
 ## 环境要求
 
 - Node.js（仅桌面版需要）
-- Python 3.10+，依赖：`aiohttp`、`fastapi`、`uvicorn`、`pydantic`、`qrcode`（CLI 只需 `aiohttp`、`qrcode`）
+- Python 3.10+，依赖：`aiohttp`、`fastapi`、`uvicorn`、`pydantic`、`qrcode`（CLI 只需 `aiohttp`、`qrcode`、`pycryptodome`）
 - ffmpeg：优先 `FFMPEG_PATH`，其次 `PATH`，最后项目根目录的 `ffmpeg.exe`
 
 ## 桌面版
@@ -54,6 +54,10 @@ bili subtitle BV1GJ411x7h7 --format srt  # 获取字幕（txt/srt/json，默认�
 bili download BV1GJ411x7h7 -o ~/Downloads
 bili download BV1GJ411x7h7 --quality 1080p --audio-only
 bili config set download_dir D:\Videos
+bili music search "平凡之路 朴树"        # 搜索网易云音乐
+bili music info 28815250                 # 查看歌曲信息与可用音质
+bili music download 28815250 --quality 320
+bili music auth login                    # 网易云扫码登录（VIP/高音质）
 bili doctor                              # 环境自检（未通过时退出码非 0）
 ```
 
