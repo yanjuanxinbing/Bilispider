@@ -25,6 +25,7 @@ from downloader import (
 from . import __version__
 from .api import (
     load_video_info,
+    map_bili_error,
     quality_list,
     quality_name,
     resolve_input,
@@ -43,9 +44,10 @@ from .auth import (
     save_cookies,
     wait_login,
 )
-from .config import DEFAULT_CONFIG, home, load_config, save_config, cookies_path
+from .config import DEFAULT_CONFIG, ensure_home, home, load_config, save_config, cookies_path
 from .errors import (
     CliError,
+    CommandExit,
     EXIT_AUTH,
     EXIT_DOWNLOAD,
     EXIT_GENERAL,
@@ -354,6 +356,8 @@ async def cmd_auth_login(args):
             cookies = await wait_login(session, key, timeout=args.timeout, on_event=on_event)
     except CliError:
         raise
+    except BiliApiError as e:
+        raise map_bili_error(e)
     except Exception as e:  # noqa: BLE001
         if is_network_error(e):
             raise CliError("NETWORK_ERROR", f"登录请求失败: {e}", EXIT_NETWORK)
@@ -394,6 +398,8 @@ async def cmd_auth_status(args):
     async with create_session(cookies) as session:
         try:
             nav = await fetch_nav(session)
+        except BiliApiError as e:
+            raise map_bili_error(e)
         except Exception as e:  # noqa: BLE001
             if is_network_error(e):
                 raise CliError("NETWORK_ERROR", f"验证登录状态失败: {e}", EXIT_NETWORK)
@@ -482,7 +488,11 @@ async def cmd_doctor(args):
     for module, required in (("aiohttp", True), ("qrcode", True)):
         try:
             m = __import__(module)
-            version = getattr(m, "__version__", "installed")
+            try:
+                from importlib.metadata import version as _pkg_version
+                version = _pkg_version(module)
+            except Exception:  # noqa: BLE001
+                version = getattr(m, "__version__", "unknown")
             checks.append({"name": module, "ok": True, "required": required, "detail": version})
         except ImportError:
             checks.append({
@@ -517,6 +527,10 @@ async def cmd_doctor(args):
                 nav = await fetch_nav(session)
                 network_ok = True
                 network_detail = "api.bilibili.com 可访问"
+            except BiliApiError as e:
+                network_ok = False
+                network_detail = f"api.bilibili.com 请求失败: {e}" + (f"；{e.hint}" if e.hint else "")
+                nav = {}
             except Exception as e:  # noqa: BLE001
                 network_ok = False
                 network_detail = f"无法访问 api.bilibili.com: {e}"
@@ -535,7 +549,10 @@ async def cmd_doctor(args):
     checks.append({"name": "auth", "ok": auth_ok, "required": False, "detail": auth_detail})
 
     overall = all(c["ok"] for c in checks if c["required"])
-    return {"ok": overall, "checks": checks}
+    payload = {"ok": overall, "checks": checks}
+    if not overall:
+        raise CommandExit(payload, EXIT_GENERAL)
+    return payload
 
 
 # ---------- parser ----------
@@ -612,6 +629,9 @@ def main(argv=None):
         if result is not None:
             emit(result)
         return 0
+    except CommandExit as e:
+        emit(e.payload)
+        return e.exit_code
     except CliError as e:
         (emit_line if getattr(args, "json", False) else emit)(e.to_dict())
         return e.exit_code

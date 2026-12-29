@@ -16,6 +16,15 @@ class CliError(Exception):
         return {"ok": False, "error": error}
 
 
+class CommandExit(Exception):
+    """携带自定义 payload 和非零退出码（用于 doctor 等需要在结果中报告失败的命令）。"""
+
+    def __init__(self, payload, exit_code):
+        super().__init__("command failed")
+        self.payload = payload
+        self.exit_code = exit_code
+
+
 # 退出码约定
 EXIT_OK = 0
 EXIT_GENERAL = 1

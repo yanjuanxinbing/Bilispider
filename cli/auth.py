@@ -2,10 +2,11 @@ import json
 import os
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 import aiohttp
 
-from downloader import NAV_URL, create_session
+from downloader import NAV_URL, BiliApiError, create_session, read_json
 
 from .config import cookies_path, home
 from .errors import CliError, EXIT_AUTH
@@ -85,7 +86,7 @@ def clear_cookies(explicit=None):
 
 async def qr_generate(session):
     async with session.get(QR_GENERATE_URL) as res:
-        data = await res.json(content_type=None)
+        data = await read_json(res, "登录")
     if data.get("code") != 0:
         raise CliError("AUTH_ERROR", f"获取登录二维码失败: {data.get('message')}", EXIT_AUTH)
     payload = data.get("data") or {}
@@ -108,7 +109,7 @@ def _extract_cookies(res):
 async def qr_poll(session, qrcode_key):
     """返回 (state, cookies, data)，state ∈ ok/scanned/waiting/expired。"""
     async with session.get(QR_POLL_URL, params={"qrcode_key": qrcode_key}) as res:
-        data = await res.json(content_type=None)
+        data = await read_json(res, "登录")
         cookies = _extract_cookies(res)
     payload = data.get("data") or {}
     code = payload.get("code")
@@ -127,7 +128,7 @@ async def qr_poll(session, qrcode_key):
 
 async def fetch_nav(session):
     async with session.get(NAV_URL) as res:
-        data = await res.json(content_type=None)
+        data = await read_json(res, "nav")
     return (data or {}).get("data") or {}
 
 
@@ -163,7 +164,8 @@ def qr_ascii(text):
 
 def render_qr_file(text, qr_file=None, width=64):
     ascii_art = qr_ascii(text)
-    path = qr_file or (home() / "login_qr.txt")
+    path = Path(qr_file) if qr_file else (home() / "login_qr.txt")
+    path.parent.mkdir(parents=True, exist_ok=True)
     text_ascii = ascii_art.replace("██", "##").replace("  ", "  ")
     path.write_text(text_ascii, encoding="utf-8")
     return path, ascii_art

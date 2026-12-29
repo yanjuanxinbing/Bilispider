@@ -34,10 +34,12 @@ RESERVED_NAMES = {
 
 
 class BiliApiError(Exception):
-    def __init__(self, code, message, api="bilibili"):
+    def __init__(self, code, message, api="bilibili", hint=None, status=None):
         self.code = code
         self.message = message
         self.api = api
+        self.hint = hint
+        self.status = status
         super().__init__(f"{api} 请求失败({code}): {message}")
 
 
@@ -51,14 +53,51 @@ def create_session(cookies=None, limit=16):
         connector=connector,
         headers=build_headers(),
         cookies=cookies or None,
+        trust_env=True,  # 读取 HTTP(S)_PROXY / NO_PROXY 环境变量
     )
+
+
+async def read_json(res, api="bilibili"):
+    """解析响应并区分风控（412 / 非 JSON）与普通 HTTP 错误。"""
+    status = res.status
+    if status == 412:
+        raise BiliApiError(412, "请求被 B 站风控拦截 (HTTP 412)", api,
+                           hint="建议先登录（auth login）或更换网络/出口 IP 后重试", status=status)
+    try:
+        data = await res.json(content_type=None)
+    except Exception:  # noqa: BLE001
+        try:
+            raw = await res.read()
+            text = raw.decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            text = ""
+        snippet = " ".join(text.split())[:120]
+        if status >= 400 or "<html" in text.lower() or "<!doctype" in text.lower():
+            raise BiliApiError(
+                status if status >= 400 else 412,
+                f"非 JSON 响应 (HTTP {status}): {snippet or '空响应'}",
+                api,
+                hint="可能触发 B 站风控，建议先登录（auth login）或更换网络/出口 IP 后重试",
+                status=status,
+            )
+        raise BiliApiError(status, f"响应 JSON 解析失败: {snippet or '空响应'}", api, status=status)
+    if not isinstance(data, dict):
+        raise BiliApiError(status, f"响应格式异常: {type(data).__name__}", api, status=status)
+    if status >= 400 and data.get("code") is None:
+        raise BiliApiError(status, f"HTTP {status} 响应", api, status=status)
+    return data
 
 
 async def get_json(session, url, params=None, api="bilibili"):
     async with session.get(url, params=params) as res:
-        data = await res.json(content_type=None)
-    if isinstance(data, dict) and data.get("code") not in (0, None):
-        raise BiliApiError(data.get("code"), data.get("message") or "未知错误", api)
+        data = await read_json(res, api)
+    code = data.get("code")
+    if code not in (0, None):
+        message = data.get("message") or "未知错误"
+        if code in (-352, -412):
+            raise BiliApiError(code, f"B 站风控校验失败: {message}", api,
+                               hint="建议先登录（auth login）或更换网络/出口 IP 后重试")
+        raise BiliApiError(code, message, api)
     return data
 
 
@@ -80,7 +119,7 @@ def sign_wbi(params, img_key, sub_key):
 
 async def get_wbi_keys(session):
     async with session.get(NAV_URL) as res:
-        data = await res.json(content_type=None)
+        data = await read_json(res, "nav")
     wbi = ((data or {}).get("data") or {}).get("wbi_img") or {}
     img_url = wbi.get("img_url") or ""
     sub_url = wbi.get("sub_url") or ""

@@ -3,13 +3,17 @@ import urllib.parse
 
 import aiohttp
 
-from downloader import BiliApiError, fetch_video_info, get_wbi_keys
+from downloader import BiliApiError, create_session, fetch_video_info, get_wbi_keys
 
-from .errors import CliError, EXIT_NOT_FOUND, EXIT_NETWORK, EXIT_USAGE
+from .errors import CliError, EXIT_AUTH, EXIT_NETWORK, EXIT_NOT_FOUND, EXIT_USAGE
 
 BV_RE = re.compile(r"BV[1-9A-HJ-NP-Za-km-z]{10}")
 AV_RE = re.compile(r"(?:^|[/?&])av(\d+)", re.IGNORECASE)
 PAGE_RE = re.compile(r"[?&]p=(\d+)")
+
+SHORT_LINK_HOSTS = ("b23.tv", "bili2233.cn")
+ALLOWED_REDIRECT_SUFFIXES = (".bilibili.com",)
+ALLOWED_REDIRECT_HOSTS = ("bilibili.com",)
 
 QUALITY_NAMES = {
     127: "8K",
@@ -54,7 +58,7 @@ def _extract_page(text):
     return int(match.group(1)) if match else None
 
 
-def parse_video_input(raw):
+def _match_input(raw):
     raw = (raw or "").strip()
     bv_match = BV_RE.search(raw)
     aid_match = AV_RE.search(raw)
@@ -65,26 +69,77 @@ def parse_video_input(raw):
         return {"bvid": None, "aid": int(aid_match.group(1)), "page": page, "url": None}
     if raw.startswith(("http://", "https://")):
         return {"bvid": None, "aid": None, "page": page, "url": raw}
-    raise CliError(
-        "INVALID_INPUT", f"无法识别的视频输入: {raw}",
-        EXIT_USAGE, hint="支持 BV 号、av 号、视频链接或 b23.tv 短链",
-    )
+    return None
+
+
+def parse_video_input(raw):
+    parsed = _match_input(raw)
+    if parsed is None:
+        raise CliError(
+            "INVALID_INPUT", f"无法识别的视频输入: {raw}",
+            EXIT_USAGE, hint="支持 BV 号、av 号、视频链接或 b23.tv 短链",
+        )
+    return parsed
+
+
+def _host_of(url):
+    return (urllib.parse.urlsplit(url).hostname or "").lower()
+
+
+def _is_short_host(host):
+    return host in SHORT_LINK_HOSTS or any(host.endswith("." + h) for h in SHORT_LINK_HOSTS)
+
+
+def _is_bili_host(host):
+    return host in ALLOWED_REDIRECT_HOSTS or any(host.endswith(s) for s in ALLOWED_REDIRECT_SUFFIXES)
 
 
 async def resolve_input(session, raw):
+    """解析用户输入。短链只允许 b23.tv / bili2233.cn，并使用无 Cookie 的独立会话解析，
+    同时校验每一跳跳转域名，避免把登录 Cookie 发给第三方站点。"""
     parsed = parse_video_input(raw)
     if parsed["bvid"] or parsed["aid"]:
         return parsed
     url = parsed["url"]
+    host = _host_of(url)
+    if not _is_short_host(host):
+        raise CliError(
+            "INVALID_INPUT", f"不支持的链接域名: {host or url}",
+            EXIT_USAGE,
+            hint="仅解析 b23.tv / bili2233.cn 短链；其他链接请直接提供 BV 号或 av 号",
+        )
+
+    current = url
     try:
-        async with session.get(url, allow_redirects=True) as res:
-            final_url = str(res.url)
+        async with create_session(None) as anon:
+            for _ in range(5):
+                async with anon.get(current, allow_redirects=False) as res:
+                    status = res.status
+                    location = res.headers.get("Location")
+                if status in (301, 302, 303, 307, 308) and location:
+                    nxt = urllib.parse.urljoin(current, location)
+                    nhost = _host_of(nxt)
+                    if not (_is_short_host(nhost) or _is_bili_host(nhost)):
+                        raise CliError(
+                            "INVALID_INPUT",
+                            f"短链跳转到非 B 站域名，已拒绝: {nhost or nxt}",
+                            EXIT_USAGE,
+                        )
+                    current = nxt
+                    matched = _match_input(current)
+                    if matched and (matched["bvid"] or matched["aid"]) and matched.get("url") is None:
+                        return matched
+                    continue
+                break
+    except CliError:
+        raise
     except Exception as e:  # noqa: BLE001
         raise CliError("NETWORK_ERROR", f"解析短链失败: {e}", EXIT_NETWORK)
-    parsed = parse_video_input(final_url)
-    if parsed["bvid"] or parsed["aid"]:
-        return parsed
-    raise CliError("INVALID_INPUT", f"短链未指向有效视频: {final_url}", EXIT_USAGE)
+
+    matched = _match_input(current)
+    if matched and (matched["bvid"] or matched["aid"]) and matched.get("url") is None:
+        return matched
+    raise CliError("INVALID_INPUT", f"短链未指向有效视频: {current}", EXIT_USAGE)
 
 
 def resolve_quality(spec, available):
@@ -119,6 +174,28 @@ def resolve_quality(spec, available):
     return code
 
 
+def map_bili_error(e):
+    api = getattr(e, "api", "bilibili")
+    code = getattr(e, "code", None)
+    message = getattr(e, "message", str(e))
+    hint = getattr(e, "hint", None)
+    if code in (412, -352, -412):
+        return CliError(
+            "RISK_CONTROL", f"{message}（{api}, code={code}）", EXIT_NETWORK,
+            hint=hint or "触发 B 站风控，建议先登录（auth login）或更换网络/出口 IP 后重试",
+            details={"api": api, "code": code},
+        )
+    if code in (-404, 62002, 62004, -400) or "不存在" in (message or "") or "不可访问" in (message or ""):
+        return CliError("VIDEO_NOT_FOUND", f"{message}（{api}）", EXIT_NOT_FOUND,
+                        details={"api": api, "code": code})
+    if code in (-101, -403):
+        return CliError("AUTH_REQUIRED", f"{message}（{api}）", EXIT_AUTH,
+                        hint="运行 `python -m cli auth login` 扫码登录",
+                        details={"api": api, "code": code})
+    return CliError("API_ERROR", f"{message}（{api}, code={code}）", EXIT_NETWORK,
+                    hint=hint, details={"api": api, "code": code})
+
+
 async def load_video_info(session, target, page=None, wbi=None):
     try:
         if wbi is None:
@@ -131,11 +208,7 @@ async def load_video_info(session, target, page=None, wbi=None):
             wbi=wbi,
         )
     except BiliApiError as e:
-        if e.code in (-404, 62002, 62004, -400) or "不存在" in (e.message or "") or "不可访问" in (e.message or ""):
-            raise CliError("VIDEO_NOT_FOUND", str(e), EXIT_NOT_FOUND)
-        if e.code in (-101, -403):
-            raise CliError("AUTH_REQUIRED", str(e), 3, hint="运行 `python -m cli auth login` 扫码登录")
-        raise CliError("API_ERROR", str(e), EXIT_NETWORK)
+        raise map_bili_error(e)
     except (aiohttp.ClientError, TimeoutError, OSError) as e:
         raise CliError("NETWORK_ERROR", f"网络请求失败: {e}", EXIT_NETWORK)
 

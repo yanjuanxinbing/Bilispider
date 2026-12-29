@@ -39,19 +39,22 @@ npm start            # 启动 Electron 并自动拉起 main.py 后端
 ## CLI 版
 
 ```bash
-pip install -r cli/requirements.txt
-python -m cli --help
+pip install -e .          # 安装后提供 `bili` 命令（依赖 aiohttp、qrcode）
+bili --help
+# 或不安装：python -m cli --help
 ```
 
 常用命令：
 
 ```bash
-python -m cli auth login                 # 扫码登录并保存 Cookie
-python -m cli info BV1GJ411x7h7          # 查看视频信息与可用清晰度
-python -m cli download BV1GJ411x7h7 -o ~/Downloads
-python -m cli download BV1GJ411x7h7 --quality 1080p --audio-only
-python -m cli config set download_dir D:\Videos
-python -m cli doctor                     # 环境自检
+bili auth login                          # 扫码登录并保存 Cookie
+bili info BV1GJ411x7h7                   # 查看视频信息与可用清晰度
+bili download BV1GJ411x7h7 -o ~/Downloads
+bili download BV1GJ411x7h7 --quality 1080p --audio-only
+bili config set download_dir D:\Videos
+bili doctor                              # 环境自检（未通过时退出码非 0）
 ```
 
-所有命令默认输出 JSON（错误同样为 JSON），进度信息走 stderr，支持非交互调用。命令、退出码、配置项及可直接粘贴给 LLM 的工具描述见 [cli/README.md](cli/README.md)。
+所有命令默认输出 JSON（错误同样为 JSON），进度信息走 stderr，支持非交互调用；网络请求遵循系统/环境变量代理设置（`HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`）。命令、错误码、退出码、配置项及可直接粘贴给 LLM 的工具描述见 [cli/README.md](cli/README.md)。
+
+测试：`python -m pytest tests -q`。

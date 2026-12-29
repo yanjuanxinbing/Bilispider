@@ -11,17 +11,21 @@ DEFAULT_CONFIG = {
 
 
 def home():
+    """返回配置目录路径（不创建目录，只读操作不应产生副作用）。"""
     env = os.environ.get("BILI_CLI_HOME")
     if env:
-        base = Path(env).expanduser()
-    elif os.name == "nt":
-        base = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "bili-cli"
-    elif sys.platform == "darwin":
-        base = Path.home() / "Library" / "Application Support" / "bili-cli"
-    else:
-        base = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "bili-cli"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+        return Path(env).expanduser()
+    if os.name == "nt":
+        return Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")) / "bili-cli"
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "bili-cli"
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "bili-cli"
+
+
+def ensure_home():
+    path = home()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def config_path():
@@ -47,6 +51,7 @@ def load_config():
 
 def save_config(cfg):
     path = config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     try:
         os.chmod(path, 0o600)
