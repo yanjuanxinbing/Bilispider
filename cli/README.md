@@ -15,6 +15,8 @@ bili --help
 ## 命令
 
 ```bash
+bili search <关键词> [--page N] [--limit 20] [--order totalrank|click|pubdate|dm|stow]
+                       [--duration 0|1|2|3|4]
 bili info <url|bv|av> [--page N]
 bili subtitle <url|bv|av> [--page N] [--lang zh-CN|ai-zh|en-US] [--format txt|srt|json]
                            [-o FILE] [--list] [--force]
@@ -45,6 +47,20 @@ bili auth login
   `{"event":"qr","url":...,"qr_file":...,"qr_png":...}`，随后 `scanned`、`success` 或错误 JSON；
   可把 `qr_png` 路径直接交给用户扫码。
 - Cookie 存放于 `%APPDATA%/bili-cli/cookies.json`（类 Unix 系统为 `~/.config/bili-cli/`），可用 `BILI_CLI_HOME` 覆盖目录，`BILI_COOKIE_FILE` 覆盖文件，`BILI_COOKIE="SESSDATA=...; bili_jct=..."` 直接传入。
+
+## 搜索
+
+```bash
+bili search "python 教程"                          # 综合排序，默认每页 20 条
+bili search "罗翔" --order click --duration 2      # 按播放排序，10-30 分钟
+bili search "纪录片" --page 2 --limit 10           # 翻页
+```
+
+参数：`--page`（从 1 开始）、`--limit`（1-50）、`--order`（`totalrank` 综合 / `click` 播放 / `pubdate` 最新 / `dm` 弹幕 / `stow` 收藏）、`--duration`（`0` 全部 / `1` <10分钟 / `2` 10-30分钟 / `3` 30-60分钟 / `4` >60分钟）。
+
+返回 `total`、`pages`、`has_more`、`results_count` 与 `results`，每条包含：
+`bvid`、`aid`、`title`（已去除高亮标签）、`author`、`mid`、`duration`（秒）、`duration_text`、`play`、`danmaku`、`favorites`、`like`、`pubdate`（Unix 时间戳）、`published_at`（UTC ISO）、`description`（≤200 字）、`url`。
+可用 `results[].bvid` 直接传给 `info` / `subtitle` / `download`。未登录时搜索可能受风控限制。
 
 ## 字幕
 
@@ -96,7 +112,9 @@ B 站风控（HTTP 412、非 JSON 的 HTML 拦截页、API `code=-352/-412`）�
 ## 给 LLM 的工具描述（可直接粘贴）
 
 ```
-bili：Bilibili 视频信息、字幕与下载 CLI，输出 JSON（也支持 python -m cli）。
+bili：Bilibili 视频搜索、信息、字幕与下载 CLI，输出 JSON（也支持 python -m cli）。
+- 搜索视频：bili search "<关键词>" [--page N] [--limit 20] [--order totalrank|click|pubdate|dm|stow]
+  [--duration 0|1|2|3|4]；结果在 results[]，用其中的 bvid 调用 info/subtitle/download。
 - 查看视频信息与可用清晰度：bili info "<url|BV>" [--page N]
 - 获取字幕文本：bili subtitle "<url|BV>" [--lang zh-CN|ai-zh|en-US] [--format txt|srt|json] [-o FILE]
   返回 JSON 的 text/content/segments 或 file 路径；先 --list 查看可用语言。

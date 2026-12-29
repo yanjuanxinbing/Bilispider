@@ -462,3 +462,126 @@ def test_auth_login_json_includes_qr_png(monkeypatch, tmp_path, capsys):
     from pathlib import Path
     assert Path(qr_event["qr_png"]).read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     assert any(line.get("event") == "success" for line in lines)
+
+
+# ---------- search ----------
+
+def test_parse_duration_text():
+    assert downloader.parse_duration_text("3:45") == 225
+    assert downloader.parse_duration_text("01:02:03") == 3723
+    assert downloader.parse_duration_text("2398:14") == 2398 * 60 + 14
+    assert downloader.parse_duration_text("") == 0
+    assert downloader.parse_duration_text("bad") == 0
+
+
+def test_search_videos_normalizes_results():
+    long_desc = "x" * 300
+    payload = {"code": 0, "data": {
+        "numResults": 1000, "numPages": 50,
+        "result": [
+            {
+                "type": "video",
+                "bvid": "BV1GJ411x7h7",
+                "aid": 80433022,
+                "title": '<em class="keyword">Python</em> &amp; 教程',
+                "author": "UP &amp; 主",
+                "mid": 486906719,
+                "duration": "3:45",
+                "play": 100,
+                "danmaku": 5,
+                "favorites": 7,
+                "like": 9,
+                "pubdate": 1700000000,
+                "description": long_desc,
+            },
+            {"type": "article", "bvid": "BV0000000000", "title": "should skip"},
+            "bad",
+        ],
+    }}
+    session = FakeSession(FakeResponse(json_data=payload))
+    data = asyncio.run(downloader.search_videos(
+        session, "python", page=2, page_size=10, order="click", wbi=("img", "sub"),
+    ))
+    assert data["total"] == 1000
+    assert data["pages"] == 50
+    assert data["page"] == 2
+    assert data["page_size"] == 10
+    assert data["order"] == "click"
+    assert len(data["results"]) == 1
+    item = data["results"][0]
+    assert item["title"] == "Python & 教程"
+    assert item["author"] == "UP & 主"
+    assert item["duration"] == 225
+    assert item["duration_text"] == "3:45"
+    assert item["url"] == "https://www.bilibili.com/video/BV1GJ411x7h7"
+    assert item["published_at"] == "2023-11-14T22:13:20Z"
+    assert len(item["description"]) == 203 and item["description"].endswith("...")
+    params = session.calls[0][1]["params"]
+    assert params["keyword"] == "python"
+    assert params["search_type"] == "video"
+    assert params["page"] == "2"
+    assert params["order"] == "click"
+    assert "w_rid" in params
+
+
+def test_search_videos_empty_result_handling():
+    payload = {"code": 0, "data": {"numResults": 0, "numPages": 0, "result": None}}
+    session = FakeSession(FakeResponse(json_data=payload))
+    data = asyncio.run(downloader.search_videos(session, "zzz", wbi=("img", "sub")))
+    assert data["results"] == []
+    assert data["total"] == 0
+
+
+def _patch_search_session(monkeypatch, search_data):
+    class DummySession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(cli, "create_session", lambda cookies=None, limit=16: DummySession())
+
+    async def fake_keys(session):
+        return ("img", "sub")
+
+    async def fake_search(session, keyword, page=1, page_size=20, order="totalrank",
+                          duration=0, wbi=None):
+        called = {"keyword": keyword, "page": page, "limit": page_size, "order": order,
+                  "duration": duration}
+        result = dict(search_data)
+        result["results"] = [{"bvid": "BV1GJ411x7h7", "title": "t", **called}]
+        return result
+
+    monkeypatch.setattr(cli, "get_wbi_keys", fake_keys)
+    monkeypatch.setattr(cli, "search_videos", fake_search)
+
+
+def test_search_command_output(monkeypatch, capsys):
+    _patch_search_session(monkeypatch, {
+        "results": [], "total": 1000, "pages": 50, "page": 1, "page_size": 2, "order": "click",
+    })
+    code = cli.main(["search", "python 教程", "--limit", "2", "--order", "click", "--duration", "2"])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["keyword"] == "python 教程"
+    assert payload["results_count"] == 1
+    assert payload["has_more"] is True
+    item = payload["results"][0]
+    assert item["limit"] == 2
+    assert item["order"] == "click"
+    assert item["duration"] == 2
+
+
+def test_search_command_validation(capsys):
+    assert cli.main(["search", "   "]) == 2
+    err = json.loads(capsys.readouterr().out)
+    assert err["error"]["code"] == "INVALID_INPUT"
+
+    assert cli.main(["search", "python", "--limit", "0"]) == 2
+    err = json.loads(capsys.readouterr().out)
+    assert err["error"]["code"] == "INVALID_INPUT"
+
+    assert cli.main(["search", "python", "--page", "0"]) == 2
+    capsys.readouterr()

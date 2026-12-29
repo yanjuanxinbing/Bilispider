@@ -4,8 +4,11 @@ import time
 import shutil
 import asyncio
 import hashlib
+import html
+import re
 import urllib.parse
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
 import aiohttp
@@ -18,6 +21,7 @@ REFERER = "https://www.bilibili.com/"
 VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
 PLAYURL_URL = "https://api.bilibili.com/x/player/wbi/playurl"
 PLAYER_V2_URL = "https://api.bilibili.com/x/player/wbi/v2"
+SEARCH_URL = "https://api.bilibili.com/x/web-interface/wbi/search/type"
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 
 MIXIN_KEY_ENC_TAB = [
@@ -254,6 +258,92 @@ async def fetch_video_info(session, bvid=None, aid=None, page=1, wbi=None):
         "video_urls": video_urls,
         "qualities": qualities,
         "muxed": muxed,
+    }
+
+
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _clean_text(value):
+    text = html.unescape(_TAG_RE.sub("", str(value or "")))
+    return " ".join(text.split())
+
+
+def parse_duration_text(text):
+    """把 '3:45' / '01:02:03' 转成秒；非法值返回 0。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return 0
+    try:
+        parts = [int(p) for p in raw.split(":")]
+    except ValueError:
+        return 0
+    if not 1 <= len(parts) <= 3:
+        return 0
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + part
+    return seconds
+
+
+async def search_videos(session, keyword, page=1, page_size=20, order="totalrank",
+                        duration=0, wbi=None):
+    """按关键词搜索视频（使用 wbi 搜索接口），返回标准化结果。"""
+    if wbi is None:
+        wbi = await get_wbi_keys(session)
+    params = {
+        "search_type": "video",
+        "keyword": keyword,
+        "page": page,
+        "page_size": page_size,
+        "order": order,
+        "duration": duration,
+    }
+    data = await get_json(session, SEARCH_URL, params=sign_wbi(params, *wbi), api="搜索")
+    payload = data.get("data") or {}
+    raw_results = payload.get("result")
+    if not isinstance(raw_results, list):
+        raw_results = []
+
+    results = []
+    for item in raw_results:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") not in (None, "video"):
+            continue
+        bvid = item.get("bvid") or ""
+        duration_text = str(item.get("duration") or "")
+        pubdate = item.get("pubdate")
+        published_at = None
+        if isinstance(pubdate, (int, float)) and pubdate > 0:
+            published_at = datetime.fromtimestamp(pubdate, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        description = _clean_text(item.get("description") or item.get("desc"))
+        if len(description) > 200:
+            description = description[:200] + "..."
+        results.append({
+            "bvid": bvid,
+            "aid": item.get("aid"),
+            "title": _clean_text(item.get("title")),
+            "author": _clean_text(item.get("author")),
+            "mid": item.get("mid"),
+            "duration": parse_duration_text(duration_text),
+            "duration_text": duration_text,
+            "play": item.get("play"),
+            "danmaku": item.get("danmaku"),
+            "favorites": item.get("favorites"),
+            "like": item.get("like"),
+            "pubdate": pubdate,
+            "published_at": published_at,
+            "description": description,
+            "url": f"https://www.bilibili.com/video/{bvid}" if bvid else (item.get("arcurl") or ""),
+        })
+    return {
+        "results": results,
+        "total": payload.get("numResults") or 0,
+        "pages": payload.get("numPages") or 0,
+        "page": page,
+        "page_size": page_size,
+        "order": order,
     }
 
 

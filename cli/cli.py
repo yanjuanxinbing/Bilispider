@@ -22,6 +22,7 @@ from downloader import (
     mux_video_audio,
     resolve_ffmpeg,
     sanitize_filename,
+    search_videos,
 )
 
 from . import __version__
@@ -175,6 +176,58 @@ async def cmd_info(args):
     if not cookies:
         result["hint"] = "未登录，可下载清晰度有限；运行 `python -m cli auth login` 扫码登录"
     return result
+
+
+# ---------- search ----------
+
+SEARCH_ORDERS = ("totalrank", "click", "pubdate", "dm", "stow")
+
+
+async def cmd_search(args):
+    keyword = (args.keyword or "").strip()
+    if not keyword:
+        raise CliError("INVALID_INPUT", "搜索关键词不能为空", EXIT_USAGE)
+    if args.page < 1:
+        raise CliError("INVALID_INPUT", "page 必须 >= 1", EXIT_USAGE)
+    if not 1 <= args.limit <= 50:
+        raise CliError("INVALID_INPUT", "limit 必须在 1-50 之间", EXIT_USAGE)
+
+    cookies = load_cookies(args.cookie_file)
+    try:
+        async with create_session(cookies) as session:
+            try:
+                wbi = await get_wbi_keys(session)
+                data = await search_videos(
+                    session, keyword,
+                    page=args.page, page_size=args.limit,
+                    order=args.order, duration=args.duration, wbi=wbi,
+                )
+            except BiliApiError as e:
+                raise map_bili_error(e)
+    except CliError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        if is_network_error(e):
+            raise CliError("NETWORK_ERROR", f"搜索失败: {e}", EXIT_NETWORK)
+        raise
+
+    results = data["results"]
+    payload = {
+        "ok": True,
+        "keyword": keyword,
+        "order": args.order,
+        "duration": args.duration,
+        "page": data["page"],
+        "page_size": data["page_size"],
+        "total": data["total"],
+        "pages": data["pages"],
+        "has_more": bool(data["pages"]) and data["page"] < data["pages"],
+        "results_count": len(results),
+        "results": results,
+    }
+    if not cookies:
+        payload["hint"] = "未登录时搜索可能受风控限制或结果不全，建议 `bili auth login`"
+    return payload
 
 
 # ---------- subtitle ----------
@@ -684,6 +737,16 @@ def build_parser():
     p_info.add_argument("input", help="BV 号、av 号、视频 URL 或 b23.tv 短链")
     p_info.add_argument("--page", type=int, default=None, help="分P 序号（默认取 URL 中的 p 或 1）")
     p_info.set_defaults(func=cmd_info)
+
+    p_search = sub.add_parser("search", parents=[common], help="搜索视频")
+    p_search.add_argument("keyword", help="搜索关键词")
+    p_search.add_argument("--page", type=int, default=1, help="页码（默认 1，从 1 开始）")
+    p_search.add_argument("--limit", type=int, default=20, help="每页条数（1-50，默认 20）")
+    p_search.add_argument("--order", choices=SEARCH_ORDERS, default="totalrank",
+                          help="排序：totalrank 综合 / click 播放 / pubdate 最新 / dm 弹幕 / stow 收藏")
+    p_search.add_argument("--duration", type=int, choices=[0, 1, 2, 3, 4], default=0,
+                          help="时长筛选：0 全部 / 1 <10分钟 / 2 10-30分钟 / 3 30-60分钟 / 4 >60分钟")
+    p_search.set_defaults(func=cmd_search)
 
     p_sub = sub.add_parser("subtitle", aliases=["subtitles"], parents=[common],
                            help="获取视频字幕（txt/srt/json）")

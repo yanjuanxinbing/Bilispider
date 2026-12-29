@@ -48,6 +48,7 @@ bili --help
 
 ```bash
 bili auth login                          # 扫码登录，生成 login_qr.png 并等待确认
+bili search "python 教程" --limit 5      # 搜索视频，返回 bvid 列表
 bili info BV1GJ411x7h7                   # 查看视频信息与可用清晰度
 bili subtitle BV1GJ411x7h7 --format srt  # 获取字幕（txt/srt/json，默认中文）
 bili download BV1GJ411x7h7 -o ~/Downloads
