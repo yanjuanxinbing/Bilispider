@@ -1,0 +1,625 @@
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import sys
+import time
+import traceback
+import uuid
+from pathlib import Path
+
+import aiohttp
+
+from downloader import (
+    BiliApiError,
+    create_session,
+    download_file,
+    fetch_video_info,
+    get_wbi_keys,
+    mux_video_audio,
+    resolve_ffmpeg,
+    sanitize_filename,
+)
+
+from . import __version__
+from .api import (
+    load_video_info,
+    quality_list,
+    quality_name,
+    resolve_input,
+    resolve_quality,
+)
+from .auth import (
+    clear_cookies,
+    cookie_file_path,
+    fetch_nav,
+    is_network_error,
+    load_cookies,
+    qr_ascii,
+    qr_generate,
+    render_qr_file,
+    require_login,
+    save_cookies,
+    wait_login,
+)
+from .config import DEFAULT_CONFIG, home, load_config, save_config, cookies_path
+from .errors import (
+    CliError,
+    EXIT_AUTH,
+    EXIT_DOWNLOAD,
+    EXIT_GENERAL,
+    EXIT_NETWORK,
+    EXIT_NOT_FOUND,
+    EXIT_USAGE,
+)
+
+QUALITY_DEFAULT_HELP = "best 或清晰度码/别名，如 80、1080p、4k"
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def emit_line(obj):
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+def log(message, quiet=False):
+    if not quiet:
+        print(message, file=sys.stderr)
+
+
+class JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        payload = {
+            "ok": False,
+            "error": {"code": "USAGE_ERROR", "message": message, "hint": self.format_usage().strip()},
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        self.exit(EXIT_USAGE)
+
+
+class Progress:
+    def __init__(self, quiet=False):
+        self.quiet = quiet
+        self.tty = sys.stderr.isatty()
+        self.values = {}
+        self.last_emit = 0.0
+        self.finished = False
+
+    def update(self, key, percent):
+        self.values[key] = int(percent)
+        if self.quiet:
+            return
+        now = time.monotonic()
+        if now - self.last_emit < 0.3:
+            return
+        self.last_emit = now
+        self._write()
+
+    def _write(self):
+        parts = " ".join(f"{k} {v}%" for k, v in self.values.items())
+        if self.tty:
+            sys.stderr.write(f"\r{parts}")
+        else:
+            sys.stderr.write(f"progress: {parts}\n")
+        sys.stderr.flush()
+
+    def finish(self):
+        if self.finished:
+            return
+        self.finished = True
+        if not self.quiet and self.values:
+            self._write()
+            if self.tty:
+                sys.stderr.write("\n")
+            sys.stderr.flush()
+
+
+def _wrap_network_error(func_name="请求"):
+    def decorator(fn):
+        async def wrapper(*args, **kwargs):
+            try:
+                return await fn(*args, **kwargs)
+            except CliError:
+                raise
+            except BiliApiError as e:
+                raise CliError("API_ERROR", str(e), EXIT_NETWORK)
+            except Exception as e:  # noqa: BLE001
+                if is_network_error(e):
+                    raise CliError("NETWORK_ERROR", f"{func_name}失败: {e}", EXIT_NETWORK)
+                raise
+        return wrapper
+    return decorator
+
+
+# ---------- info ----------
+
+async def cmd_info(args):
+    cookies = load_cookies(args.cookie_file)
+    try:
+        async with create_session(cookies) as session:
+            target = await resolve_input(session, args.input)
+            info = await load_video_info(session, target, page=args.page)
+    except CliError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        if is_network_error(e):
+            raise CliError("NETWORK_ERROR", f"获取视频信息失败: {e}", EXIT_NETWORK)
+        raise
+
+    qualities = quality_list(info["qualities"])
+    best = qualities[0] if qualities else None
+    result = {
+        "ok": True,
+        "bvid": info["bvid"],
+        "aid": info["aid"],
+        "title": info["title"],
+        "page": info["page"],
+        "pages_count": info["pages_count"],
+        "part": info["part_title"],
+        "pages": info["pages"],
+        "duration": info["duration"],
+        "owner": info["owner"],
+        "cid": info["cid"],
+        "qualities": qualities,
+        "best_quality": best,
+    }
+    if not cookies:
+        result["hint"] = "未登录，可下载清晰度有限；运行 `python -m cli auth login` 扫码登录"
+    return result
+
+
+# ---------- download ----------
+
+def _resolve_target(args, cfg, info, ext):
+    base = info["title"]
+    if info["pages_count"] > 1:
+        part = info["part_title"] or f"P{info['page']}"
+        base = f"{info['title']} - P{info['page']} {part}"
+    filename = sanitize_filename(base) + ext
+    if args.out:
+        out = Path(args.out).expanduser()
+        if str(args.out).endswith(("/", "\\")) or out.is_dir():
+            target = out / filename
+        else:
+            target = out.with_name(out.name + ext) if not out.suffix else out
+        target = target.resolve(strict=False)
+    else:
+        target = (Path(cfg["download_dir"]).expanduser() / filename).resolve(strict=False)
+    return target
+
+
+async def _download_video(session, info, quality, target, ffmpeg, progress, quiet):
+    if info.get("muxed"):
+        await download_file(
+            session, info["video_urls"][quality], str(target),
+            lambda p: progress.update("download", p),
+        )
+        return
+    if not info.get("audio_urls"):
+        raise CliError("NO_AUDIO", "未获取到音频流", EXIT_DOWNLOAD)
+    if not _ffmpeg_available(ffmpeg):
+        raise CliError(
+            "FFMPEG_NOT_FOUND", f"找不到 ffmpeg: {ffmpeg}", EXIT_GENERAL,
+            hint="安装 ffmpeg 并加入 PATH，或 `python -m cli config set ffmpeg <路径>`",
+        )
+    uid = uuid.uuid4().hex[:8]
+    video_tmp = target.parent / f".{uid}.video.m4s"
+    audio_tmp = target.parent / f".{uid}.audio.m4s"
+    try:
+        await asyncio.gather(
+            download_file(session, info["video_urls"][quality], str(video_tmp),
+                          lambda p: progress.update("video", p)),
+            download_file(session, info["audio_urls"], str(audio_tmp),
+                          lambda p: progress.update("audio", p)),
+        )
+        progress.finish()
+        log("正在合并音视频...", quiet)
+        await asyncio.to_thread(mux_video_audio, str(video_tmp), str(audio_tmp), str(target), ffmpeg)
+    finally:
+        for tmp in (video_tmp, audio_tmp):
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+
+
+def _ffmpeg_available(ffmpeg):
+    if os.path.isfile(ffmpeg):
+        return True
+    return shutil.which(ffmpeg) is not None
+
+
+async def cmd_download(args):
+    cfg = load_config()
+    cookies = load_cookies(args.cookie_file)
+    started = time.monotonic()
+
+    async with create_session(cookies) as session:
+        target_input = await resolve_input(session, args.input)
+        info = await load_video_info(session, target_input, page=args.page)
+
+        ext = ".m4a" if args.audio_only else ".mp4"
+        target = _resolve_target(args, cfg, info, ext)
+        exists = target.exists()
+
+        quality_code = None
+        if not args.audio_only:
+            spec = args.quality if args.quality is not None else cfg.get("quality", "best")
+            quality_code = resolve_quality(spec, info["qualities"])
+
+        if args.audio_only and not info.get("audio_urls"):
+            raise CliError(
+                "AUDIO_UNAVAILABLE", "该视频没有独立的音频流",
+                EXIT_NOT_FOUND, hint="改用视频下载模式",
+            )
+
+        if args.dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "file": str(target),
+                "exists": exists,
+                "bvid": info["bvid"],
+                "page": info["page"],
+                "title": info["title"],
+                "part": info["part_title"],
+                "audio_only": bool(args.audio_only),
+                "quality": (
+                    {"code": quality_code, "name": quality_name(quality_code)}
+                    if quality_code is not None else None
+                ),
+                "duration": info["duration"],
+            }
+
+        if exists and not args.force:
+            raise CliError(
+                "FILE_EXISTS", f"目标文件已存在: {target}", EXIT_GENERAL,
+                hint="使用 --force 覆盖，或用 -o 指定其他路径",
+                details={"file": str(target)},
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        progress = Progress(args.quiet)
+        ffmpeg = resolve_ffmpeg(args.ffmpeg or cfg.get("ffmpeg"))
+        try:
+            if args.audio_only:
+                await download_file(
+                    session, info["audio_urls"], str(target),
+                    lambda p: progress.update("download", p),
+                )
+            else:
+                await _download_video(session, info, quality_code, target, ffmpeg, progress, args.quiet)
+        except CliError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            if is_network_error(e):
+                raise CliError("NETWORK_ERROR", f"下载失败: {e}", EXIT_NETWORK)
+            raise CliError("DOWNLOAD_FAILED", f"下载失败: {e}", EXIT_DOWNLOAD,
+                           details={"file": str(target)})
+        finally:
+            progress.finish()
+
+    size = target.stat().st_size if target.exists() else 0
+    return {
+        "ok": True,
+        "file": str(target),
+        "bvid": info["bvid"],
+        "page": info["page"],
+        "title": info["title"],
+        "part": info["part_title"],
+        "audio_only": bool(args.audio_only),
+        "quality": (
+            {"code": quality_code, "name": quality_name(quality_code)}
+            if quality_code is not None else None
+        ),
+        "size": size,
+        "duration": info["duration"],
+        "elapsed": round(time.monotonic() - started, 2),
+    }
+
+
+# ---------- auth ----------
+
+async def cmd_auth_login(args):
+    quiet = args.quiet
+    qr_url = None
+    key = None
+    try:
+        async with create_session(None) as session:
+            qr_url, key = await qr_generate(session)
+            qr_file, ascii_art = render_qr_file(qr_url)
+            if args.json:
+                emit_line({
+                    "event": "qr",
+                    "url": qr_url,
+                    "qrcode_key": key,
+                    "qr_file": str(qr_file),
+                    "expires_in": args.timeout,
+                })
+            if not quiet and (sys.stderr.isatty() or not args.json):
+                print(ascii_art, file=sys.stderr)
+            if not args.json:
+                log(f"请使用 B 站手机客户端扫码登录（{args.timeout}s 内有效），二维码也已保存到 {qr_file}", quiet)
+
+            def on_event(name, payload):
+                if args.json:
+                    emit_line({"event": name})
+                else:
+                    log("已扫码，请在手机上确认登录...", quiet)
+
+            cookies = await wait_login(session, key, timeout=args.timeout, on_event=on_event)
+    except CliError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        if is_network_error(e):
+            raise CliError("NETWORK_ERROR", f"登录请求失败: {e}", EXIT_NETWORK)
+        raise
+
+    user = {}
+    try:
+        async with create_session(cookies) as session:
+            nav = await fetch_nav(session)
+            if nav.get("isLogin"):
+                user = {
+                    "mid": nav.get("mid"),
+                    "uname": nav.get("uname"),
+                    "vip_status": nav.get("vipStatus"),
+                }
+    except Exception:  # noqa: BLE001
+        pass
+
+    path = save_cookies(cookies, user, args.cookie_file)
+    result = {
+        "ok": True,
+        "logged_in": True,
+        "user": user,
+        "cookies_file": path,
+        "cookie_names": sorted(cookies.keys()),
+    }
+    if args.json:
+        emit_line({"event": "success", **result})
+        return None
+    return result
+
+
+async def cmd_auth_status(args):
+    cookies = load_cookies(args.cookie_file)
+    if not cookies:
+        raise CliError("AUTH_REQUIRED", "尚未登录", EXIT_AUTH,
+                       hint="运行 `python -m cli auth login` 扫码登录")
+    async with create_session(cookies) as session:
+        try:
+            nav = await fetch_nav(session)
+        except Exception as e:  # noqa: BLE001
+            if is_network_error(e):
+                raise CliError("NETWORK_ERROR", f"验证登录状态失败: {e}", EXIT_NETWORK)
+            raise
+    path = cookie_file_path(args.cookie_file)
+    if not nav.get("isLogin"):
+        raise CliError("AUTH_REQUIRED", "登录状态已失效", EXIT_AUTH,
+                       hint="运行 `python -m cli auth login` 重新扫码登录",
+                       details={"cookies_file": path})
+    return {
+        "ok": True,
+        "logged_in": True,
+        "user": {
+            "mid": nav.get("mid"),
+            "uname": nav.get("uname"),
+            "vip_status": nav.get("vipStatus"),
+        },
+        "cookies_file": path,
+    }
+
+
+async def cmd_auth_logout(args):
+    path, removed = clear_cookies(args.cookie_file)
+    return {"ok": True, "logged_out": True, "removed": removed, "cookies_file": path}
+
+
+# ---------- config ----------
+
+CONFIG_KEYS = ("download_dir", "quality", "ffmpeg")
+
+
+async def cmd_config_get(args):
+    cfg = load_config()
+    if args.key:
+        if args.key not in CONFIG_KEYS:
+            raise CliError("INVALID_CONFIG_KEY", f"未知配置项: {args.key}", EXIT_USAGE,
+                           hint=f"可用配置项: {', '.join(CONFIG_KEYS)}")
+        value = cfg.get(args.key)
+        if args.key == "download_dir":
+            value = os.path.abspath(os.path.expanduser(value))
+        return {"ok": True, "key": args.key, "value": value}
+    return {
+        "ok": True,
+        "config": cfg,
+        "config_file": str(home() / "config.json"),
+        "cookies_file": str(cookies_path()),
+    }
+
+
+async def cmd_config_set(args):
+    if args.key not in CONFIG_KEYS:
+        raise CliError("INVALID_CONFIG_KEY", f"未知配置项: {args.key}", EXIT_USAGE,
+                       hint=f"可用配置项: {', '.join(CONFIG_KEYS)}")
+    value = args.value
+    if args.key == "download_dir":
+        value = os.path.abspath(os.path.expanduser(value))
+    elif args.key == "quality":
+        text = str(value).strip()
+        from .api import QUALITY_ALIASES, QUALITY_NAMES
+        normalized = text.lower().replace(" ", "")
+        if normalized != "best" and not normalized.isdigit() and normalized not in QUALITY_ALIASES and \
+                not any(normalized == name.lower().replace(" ", "") for name in QUALITY_NAMES.values()):
+            raise CliError("INVALID_QUALITY", f"无效的清晰度: {value}", EXIT_USAGE,
+                           hint="可用 best、数字码（如 80）或别名（如 1080p）")
+        value = text
+    elif args.key == "ffmpeg":
+        value = value.strip() or None
+    cfg = load_config()
+    cfg[args.key] = value
+    path = save_config(cfg)
+    return {"ok": True, "key": args.key, "value": value, "config_file": str(path)}
+
+
+# ---------- doctor ----------
+
+async def cmd_doctor(args):
+    checks = []
+
+    checks.append({
+        "name": "python",
+        "ok": sys.version_info >= (3, 10),
+        "required": True,
+        "detail": sys.version.split()[0],
+    })
+
+    for module, required in (("aiohttp", True), ("qrcode", True)):
+        try:
+            m = __import__(module)
+            version = getattr(m, "__version__", "installed")
+            checks.append({"name": module, "ok": True, "required": required, "detail": version})
+        except ImportError:
+            checks.append({
+                "name": module, "ok": False, "required": required,
+                "detail": f"未安装，执行 `pip install {module}`",
+            })
+
+    cfg = load_config()
+    ffmpeg = resolve_ffmpeg(args.ffmpeg or cfg.get("ffmpeg"))
+    if _ffmpeg_available(ffmpeg):
+        detail = ffmpeg
+        try:
+            import subprocess
+            proc = subprocess.run([ffmpeg, "-version"], capture_output=True, text=True, timeout=10)
+            if proc.returncode == 0:
+                detail = f"{ffmpeg} ({proc.stdout.splitlines()[0] if proc.stdout else 'ok'})"
+        except Exception:  # noqa: BLE001
+            pass
+        checks.append({"name": "ffmpeg", "ok": True, "required": True, "detail": detail})
+    else:
+        checks.append({
+            "name": "ffmpeg", "ok": False, "required": True,
+            "detail": "未找到 ffmpeg，安装并加入 PATH 或 config set ffmpeg <路径>",
+        })
+
+    cookies = load_cookies(args.cookie_file)
+    auth_ok = False
+    auth_detail = "未登录"
+    try:
+        async with create_session(cookies) as session:
+            try:
+                nav = await fetch_nav(session)
+                network_ok = True
+                network_detail = "api.bilibili.com 可访问"
+            except Exception as e:  # noqa: BLE001
+                network_ok = False
+                network_detail = f"无法访问 api.bilibili.com: {e}"
+                nav = {}
+        checks.append({"name": "network", "ok": network_ok, "required": True, "detail": network_detail})
+        if network_ok and cookies:
+            if nav.get("isLogin"):
+                auth_ok = True
+                auth_detail = f"已登录: {nav.get('uname')} (mid={nav.get('mid')})"
+            else:
+                auth_detail = "Cookie 已失效，需要重新扫码登录"
+        elif not cookies:
+            auth_detail = "未登录（仍可下载低清晰度），可运行 auth login"
+    except Exception as e:  # noqa: BLE001
+        checks.append({"name": "network", "ok": False, "required": True, "detail": str(e)})
+    checks.append({"name": "auth", "ok": auth_ok, "required": False, "detail": auth_detail})
+
+    overall = all(c["ok"] for c in checks if c["required"])
+    return {"ok": overall, "checks": checks}
+
+
+# ---------- parser ----------
+
+def build_parser():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--json", action="store_true", help="输出 JSON（始终为 JSON，此参数为兼容保留）")
+    common.add_argument("--cookie-file", default=None, help="指定 cookies.json 路径（也可用 BILI_COOKIE_FILE）")
+
+    parser = JsonArgumentParser(prog="bili", description="Bilibili 视频/音频下载 CLI（面向 AI agent）")
+    parser.add_argument("--version", action="version", version=f"bili {__version__}")
+    parser.add_argument("--debug", action="store_true", help="出错时输出堆栈到 stderr")
+    parser.add_argument("--cookie-file", dest="cookie_file_global", default=None, help=argparse.SUPPRESS)
+
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=JsonArgumentParser)
+
+    p_info = sub.add_parser("info", parents=[common], help="获取视频信息与可用清晰度")
+    p_info.add_argument("input", help="BV 号、av 号、视频 URL 或 b23.tv 短链")
+    p_info.add_argument("--page", type=int, default=None, help="分P 序号（默认取 URL 中的 p 或 1）")
+    p_info.set_defaults(func=cmd_info)
+
+    p_dl = sub.add_parser("download", parents=[common], help="下载视频或音频")
+    p_dl.add_argument("input", help="BV 号、av 号、视频 URL 或 b23.tv 短链")
+    p_dl.add_argument("--page", type=int, default=None, help="分P 序号（默认取 URL 中的 p 或 1）")
+    p_dl.add_argument("--quality", default=None, help=QUALITY_DEFAULT_HELP)
+    p_dl.add_argument("--audio-only", action="store_true", help="仅下载音频（m4a）")
+    p_dl.add_argument("-o", "--out", default=None, help="输出目录或文件路径")
+    p_dl.add_argument("--force", action="store_true", help="覆盖已存在的目标文件")
+    p_dl.add_argument("--dry-run", action="store_true", help="只解析，不实际下载")
+    p_dl.add_argument("--quiet", action="store_true", help="不输出进度日志")
+    p_dl.add_argument("--ffmpeg", default=None, help="指定 ffmpeg 可执行文件路径")
+    p_dl.set_defaults(func=cmd_download)
+
+    p_auth = sub.add_parser("auth", help="登录态管理")
+    auth_sub = p_auth.add_subparsers(dest="auth_command", required=True, parser_class=JsonArgumentParser)
+
+    p_login = auth_sub.add_parser("login", parents=[common], help="扫码登录并保存 Cookie")
+    p_login.add_argument("--timeout", type=int, default=180, help="等待扫码超时秒数（默认 180）")
+    p_login.add_argument("--quiet", action="store_true", help="不打印二维码和提示")
+    p_login.set_defaults(func=cmd_auth_login)
+
+    p_status = auth_sub.add_parser("status", parents=[common], help="查看登录状态")
+    p_status.set_defaults(func=cmd_auth_status)
+
+    p_logout = auth_sub.add_parser("logout", parents=[common], help="删除本地 Cookie")
+    p_logout.set_defaults(func=cmd_auth_logout)
+
+    p_cfg = sub.add_parser("config", help="配置管理")
+    cfg_sub = p_cfg.add_subparsers(dest="config_command", required=True, parser_class=JsonArgumentParser)
+
+    p_cfg_get = cfg_sub.add_parser("get", parents=[common], help="查看配置")
+    p_cfg_get.add_argument("key", nargs="?", default=None)
+    p_cfg_get.set_defaults(func=cmd_config_get)
+
+    p_cfg_set = cfg_sub.add_parser("set", parents=[common], help="修改配置")
+    p_cfg_set.add_argument("key")
+    p_cfg_set.add_argument("value")
+    p_cfg_set.set_defaults(func=cmd_config_set)
+
+    p_doctor = sub.add_parser("doctor", parents=[common], help="环境自检")
+    p_doctor.add_argument("--ffmpeg", default=None, help="指定 ffmpeg 可执行文件路径")
+    p_doctor.set_defaults(func=cmd_doctor)
+
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "cookie_file", None) and getattr(args, "cookie_file_global", None):
+        args.cookie_file = args.cookie_file_global
+    try:
+        result = asyncio.run(args.func(args))
+        if result is not None:
+            emit(result)
+        return 0
+    except CliError as e:
+        (emit_line if getattr(args, "json", False) else emit)(e.to_dict())
+        return e.exit_code
+    except KeyboardInterrupt:
+        emit({"ok": False, "error": {"code": "INTERRUPTED", "message": "操作已中断"}})
+        return 130
+    except Exception as e:  # noqa: BLE001
+        if getattr(args, "debug", False):
+            traceback.print_exc()
+        emit({"ok": False, "error": {"code": "INTERNAL_ERROR", "message": str(e)}})
+        return EXIT_GENERAL
