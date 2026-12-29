@@ -602,3 +602,148 @@ def test_search_videos_normalizes_short_duration_text():
     data = asyncio.run(downloader.search_videos(session, "x", wbi=("img", "sub")))
     assert data["results"][0]["duration_text"] == "1:04"
     assert data["results"][0]["duration"] == 64
+
+
+# ---------- comments ----------
+
+def _sample_reply(rpid, message="hi", like=1, ctime=1700000000, **extra):
+    item = {
+        "rpid": rpid,
+        "root": extra.pop("root", 0),
+        "parent": extra.pop("parent", 0),
+        "like": like,
+        "ctime": ctime,
+        "rcount": extra.pop("rcount", 0),
+        "member": {"mid": "42", "uname": "tester", "level_info": {"current_level": 5}},
+        "content": {"message": message},
+        "reply_control": {"location": "IP属地：上海"},
+    }
+    item.update(extra)
+    return item
+
+
+def test_fetch_comments_normalizes_and_pinned():
+    payload = {"code": 0, "data": {
+        "page": {"count": 25},
+        "support_mode": [2, 3],
+        "top": _sample_reply(99, "pinned", rcount=3),
+        "replies": [
+            _sample_reply(1, "主楼", replies=[
+                _sample_reply(2, "楼中楼", root=1, parent=1),
+            ]),
+            {"rpid": 3, "like": 0,
+             "content": {"message": "带图", "pictures": [{"img_src": "https://img/x.jpg"}]},
+             "member": {"uname": "u", "level_info": {}}},
+        ],
+    }}
+    session = FakeAnonSession([FakeResponse(json_data=payload)])
+    data = asyncio.run(downloader.fetch_comments(
+        session, 123, sort="time", page=2, page_size=10,
+    ))
+    assert data["total"] == 25
+    assert data["pages"] == 3
+    assert data["page"] == 2
+    assert data["sort"] == "time"
+    assert session.calls[0][1]["params"] == {
+        "type": 1, "oid": 123, "sort": 0, "pn": 2, "ps": 10,
+    }
+    first = data["comments"][0]
+    assert first["author"] == {"mid": "42", "name": "tester", "level": 5}
+    assert first["message"] == "主楼"
+    assert first["published_at"] == "2023-11-14T22:13:20Z"
+    assert first["location"] == "上海"
+    assert first["reply_count"] == 0
+    assert first["replies"][0]["rpid"] == 2
+    assert first["replies"][0]["root"] == 1
+    second = data["comments"][1]
+    assert second["pictures"] == ["https://img/x.jpg"]
+    assert "location" not in second
+    assert data["pinned"]["rpid"] == 99
+
+
+def test_fetch_comments_no_replies_and_sub_replies():
+    main_payload = {"code": 0, "data": {
+        "page": {"count": 1},
+        "replies": [_sample_reply(1, rcount=5)],
+    }}
+    session = FakeAnonSession([FakeResponse(json_data=main_payload)])
+    data = asyncio.run(downloader.fetch_comments(session, 123, include_replies=False))
+    assert "replies" not in data["comments"][0]
+
+    sub_payload = {"code": 0, "data": {
+        "page": {"count": 5},
+        "replies": [
+            _sample_reply(2, "r2", root=1, parent=1),
+            _sample_reply(3, "r3", root=1, parent=1),
+        ],
+    }}
+    session = FakeAnonSession([
+        FakeResponse(json_data=main_payload),
+        FakeResponse(json_data=sub_payload),
+    ])
+    data = asyncio.run(downloader.fetch_comments(session, 123, replies_limit=2))
+    assert [r["rpid"] for r in data["comments"][0]["replies"]] == [2, 3]
+    assert session.calls[1][0].endswith("/x/v2/reply/reply")
+    assert session.calls[1][1]["params"] == {
+        "type": 1, "oid": 123, "root": 1, "pn": 1, "ps": 2,
+    }
+
+
+def test_map_comment_disabled_error():
+    mapped = api.map_bili_error(downloader.BiliApiError(12002, "评论区已关闭", "评论"))
+    assert mapped.code == "COMMENTS_DISABLED"
+    assert mapped.exit_code == EXIT_NOT_FOUND
+
+
+def _patch_comment(monkeypatch, data):
+    class DummySession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+    monkeypatch.setattr(cli, "create_session", lambda cookies=None, limit=16: DummySession())
+
+    async def fake_resolve(session, raw):
+        return {"bvid": "BV1GJ411x7h7", "aid": 1, "page": None, "url": None}
+
+    async def fake_brief(session, bvid=None, aid=None):
+        return {"bvid": "BV1GJ411x7h7", "aid": 1, "title": "测试视频"}
+
+    async def fake_comments(session, aid, **kwargs):
+        called.update(kwargs)
+        return data
+
+    called = {}
+    monkeypatch.setattr(cli, "resolve_input", fake_resolve)
+    monkeypatch.setattr(cli, "fetch_video_brief", fake_brief)
+    monkeypatch.setattr(cli, "fetch_comments", fake_comments)
+    return called
+
+
+def test_comment_command_output_and_validation(monkeypatch, capsys):
+    called = _patch_comment(monkeypatch, {
+        "comments": [{"rpid": 1, "message": "hi", "replies": []}],
+        "pinned": {"rpid": 9, "message": "top"},
+        "total": 30, "pages": 3, "page": 1, "page_size": 10, "sort": "hot",
+    })
+    code = cli.main(["comment", "BV1GJ411x7h7", "--limit", "10", "--sort", "hot",
+                     "--replies", "5"])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["bvid"] == "BV1GJ411x7h7"
+    assert payload["title"] == "测试视频"
+    assert payload["has_more"] is True
+    assert payload["results_count"] == 1
+    assert payload["pinned"]["rpid"] == 9
+    assert called["replies_limit"] == 5
+    assert called["include_replies"] is True
+
+    assert cli.main(["comment", "BV1GJ411x7h7", "--limit", "21"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "INVALID_INPUT"
+    assert cli.main(["comment", "BV1GJ411x7h7", "--replies", "5", "--no-replies"]) == 2
+    capsys.readouterr()
+    assert cli.main(["comment", "BV1GJ411x7h7", "--page", "0"]) == 2
+    capsys.readouterr()

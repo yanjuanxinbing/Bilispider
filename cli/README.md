@@ -17,6 +17,8 @@ bili --help
 ```bash
 bili search <关键词> [--page N] [--limit 20] [--order totalrank|click|pubdate|dm|stow]
                        [--duration 0|1|2|3|4]
+bili comment <url|bv|av> [--page 1] [--limit 20] [--sort hot|time]
+                         [--replies N] [--no-replies]
 bili info <url|bv|av> [--page N]
 bili subtitle <url|bv|av> [--page N] [--lang zh-CN|ai-zh|en-US] [--format txt|srt|json]
                            [-o FILE] [--list] [--force]
@@ -68,6 +70,21 @@ bili search "纪录片" --page 2 --limit 10           # 翻页
 返回 `total`、`pages`、`has_more`、`results_count` 与 `results`，每条包含：
 `bvid`、`aid`、`title`（已去除高亮标签）、`author`、`mid`、`duration`（秒）、`duration_text`、`play`、`danmaku`、`favorites`、`like`、`pubdate`（Unix 时间戳）、`published_at`（UTC ISO）、`description`（≤200 字）、`url`。
 可用 `results[].bvid` 直接传给 `info` / `subtitle` / `download`。未登录时搜索可能受风控限制。
+
+## 评论
+
+```bash
+bili comment BV1rpWjevEip                    # 热门评论，默认每页 20 条，带楼中楼预览
+bili comment BV1rpWjevEip --sort time --page 2 --limit 10
+bili comment BV1rpWjevEip --replies 5        # 每条评论额外拉取前 5 条回复
+bili comment BV1rpWjevEip --no-replies       # 不输出楼中楼回复
+```
+
+参数：`--page`（评论页码，从 1 开始）、`--limit`（1-20，默认 20）、`--sort`（`hot` 热门 / `time` 最新）、`--replies N`（1-50，额外拉取楼中楼回复）、`--no-replies`。输入支持 BV 号、av 号、视频 URL、b23.tv 短链；评论按视频维度获取（忽略分 P）。
+
+返回 `bvid`、`aid`、`title`、`sort`、`page`、`page_size`、`total`、`pages`、`has_more`、`results_count`、`comments`，有置顶评论时额外返回 `pinned`。每条评论包含：
+`rpid`、`root`、`parent`、`author`（`mid`/`name`/`level`）、`message`、`like`、`reply_count`、`ctime`、`published_at`（UTC ISO）、`location`（IP 属地，若有）、`pictures`（配图 URL，若有）、`replies`（楼中楼预览或 `--replies N` 拉取的回复）。
+评论区关闭时返回 `COMMENTS_DISABLED`（退出码 4）；风控与登录错误映射同其他 B 站命令。
 
 ## 字幕
 
@@ -150,6 +167,8 @@ bili：Bilibili 视频搜索、信息、字幕与下载 CLI，输出 JSON（也�
 - 搜索视频：bili search "<关键词>" [--page N] [--limit 20] [--order totalrank|click|pubdate|dm|stow]
   [--duration 0|1|2|3|4]；结果在 results[]，用其中的 bvid 调用 info/subtitle/download。
 - 查看视频信息与可用清晰度：bili info "<url|BV>" [--page N]
+- 获取视频评论：bili comment "<url|BV|av>" [--page N] [--limit 20] [--sort hot|time]
+  [--replies N] [--no-replies]；评论在 comments[]，含 author/message/like/reply_count/replies，置顶在 pinned。
 - 获取字幕文本：bili subtitle "<url|BV>" [--lang zh-CN|ai-zh|en-US] [--format txt|srt|json] [-o FILE]
   返回 JSON 的 text/content/segments 或 file 路径；先 --list 查看可用语言。
 - 下载视频（默认最高可用清晰度）：bili download "<url|BV>" --quality best -o "<dir>"

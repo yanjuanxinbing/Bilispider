@@ -22,6 +22,8 @@ VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
 PLAYURL_URL = "https://api.bilibili.com/x/player/wbi/playurl"
 PLAYER_V2_URL = "https://api.bilibili.com/x/player/wbi/v2"
 SEARCH_URL = "https://api.bilibili.com/x/web-interface/wbi/search/type"
+REPLY_URL = "https://api.bilibili.com/x/v2/reply"
+REPLY_REPLY_URL = "https://api.bilibili.com/x/v2/reply/reply"
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 
 MIXIN_KEY_ENC_TAB = [
@@ -356,6 +358,165 @@ async def search_videos(session, keyword, page=1, page_size=20, order="totalrank
         "page": page,
         "page_size": page_size,
         "order": order,
+    }
+
+
+async def fetch_video_brief(session, bvid=None, aid=None):
+    """只获取视频标题等基础信息（评论等场景不必拉播放地址）。"""
+    params = {"bvid": bvid} if bvid else {"aid": aid}
+    data = await get_json(session, VIEW_URL, params=params, api="视频信息")
+    info = data.get("data")
+    if not info:
+        raise BiliApiError(-404, "视频不存在或不可访问", "视频信息")
+    return {
+        "bvid": info.get("bvid") or "",
+        "aid": info.get("aid"),
+        "title": _clean_text(info.get("title")),
+    }
+
+
+def _normalize_reply(reply, include_preview=True):
+    member = reply.get("member") or {}
+    content = reply.get("content") or {}
+    level_info = member.get("level_info") or {}
+    ctime = reply.get("ctime")
+    published_at = None
+    if isinstance(ctime, (int, float)) and ctime > 0:
+        published_at = datetime.fromtimestamp(ctime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    location = (reply.get("reply_control") or {}).get("location")
+    if isinstance(location, str):
+        location = location.strip()
+        for prefix in ("IP属地：", "IP属地:"):
+            if location.startswith(prefix):
+                location = location[len(prefix):].strip()
+                break
+        location = location or None
+    else:
+        location = None
+
+    message = str(content.get("message") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    pictures = [
+        picture.get("img_src")
+        for picture in (content.get("pictures") or [])
+        if isinstance(picture, dict) and picture.get("img_src")
+    ]
+    item = {
+        "rpid": reply.get("rpid"),
+        "root": reply.get("root") or 0,
+        "parent": reply.get("parent") or 0,
+        "author": {
+            "mid": member.get("mid") or reply.get("mid"),
+            "name": member.get("uname") or "",
+            "level": level_info.get("current_level"),
+        },
+        "message": message,
+        "like": reply.get("like") or 0,
+        "reply_count": reply.get("rcount") or 0,
+        "ctime": ctime,
+        "published_at": published_at,
+    }
+    if location:
+        item["location"] = location
+    if pictures:
+        item["pictures"] = pictures
+    if include_preview:
+        nested = reply.get("replies")
+        if isinstance(nested, list):
+            item["replies"] = [
+                _normalize_reply(child, include_preview=False)
+                for child in nested
+                if isinstance(child, dict)
+            ]
+    return item
+
+
+def _extract_pinned_reply(payload):
+    top = payload.get("top")
+    if isinstance(top, dict) and top.get("content") and top.get("member"):
+        return top
+    upper = payload.get("upper")
+    if isinstance(upper, dict):
+        top = upper.get("top")
+        if isinstance(top, dict) and top.get("content") and top.get("member"):
+            return top
+    return None
+
+
+async def fetch_sub_replies(session, aid, root, limit=20):
+    """拉取某条评论下的回复（最多 limit 条，每页上限 20）。"""
+    results = []
+    page = 1
+    while len(results) < limit:
+        page_size = min(20, limit - len(results))
+        data = await get_json(
+            session, REPLY_REPLY_URL,
+            params={"type": 1, "oid": aid, "root": root, "pn": page, "ps": page_size},
+            api="评论回复",
+        )
+        payload = data.get("data") or {}
+        raw_replies = payload.get("replies") or []
+        if not raw_replies:
+            break
+        for reply in raw_replies:
+            if isinstance(reply, dict):
+                results.append(_normalize_reply(reply, include_preview=False))
+        if len(raw_replies) < page_size:
+            break
+        page += 1
+    return results[:limit]
+
+
+async def fetch_comments(session, aid, sort="hot", page=1, page_size=20,
+                         replies_limit=0, include_replies=True):
+    """获取视频评论（主楼 + 楼中楼预览或指定数量的回复）。"""
+    if not aid:
+        raise BiliApiError(-400, "缺少 aid", "评论")
+    sort_code = 0 if sort == "time" else 2
+    data = await get_json(
+        session, REPLY_URL,
+        params={"type": 1, "oid": aid, "sort": sort_code, "pn": page, "ps": page_size},
+        api="评论",
+    )
+    payload = data.get("data") or {}
+    raw_replies = payload.get("replies") or []
+    page_info = payload.get("page") or {}
+    try:
+        total = int(page_info.get("count") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    pages = (total + page_size - 1) // page_size if total and page_size else 0
+
+    comments = [
+        _normalize_reply(reply, include_preview=include_replies)
+        for reply in raw_replies
+        if isinstance(reply, dict)
+    ]
+    if replies_limit > 0 or include_replies:
+        for comment in comments:
+            comment.setdefault("replies", [])
+    if replies_limit > 0:
+        for comment in comments:
+            if (comment.get("reply_count") or 0) > 0 and comment.get("rpid") is not None:
+                comment["replies"] = await fetch_sub_replies(
+                    session, aid, comment["rpid"], limit=replies_limit,
+                )
+
+    pinned = _extract_pinned_reply(payload)
+    pinned_comment = (
+        _normalize_reply(pinned, include_preview=include_replies) if pinned else None
+    )
+    if pinned_comment is not None and (replies_limit > 0 or include_replies):
+        pinned_comment.setdefault("replies", [])
+
+    return {
+        "comments": comments,
+        "pinned": pinned_comment,
+        "total": total,
+        "pages": pages,
+        "page": page,
+        "page_size": page_size,
+        "sort": sort,
     }
 
 

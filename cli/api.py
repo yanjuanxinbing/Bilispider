@@ -188,6 +188,10 @@ def map_bili_error(e):
     if code in (-404, 62002, 62004, -400) or "不存在" in (message or "") or "不可访问" in (message or ""):
         return CliError("VIDEO_NOT_FOUND", f"{message}（{api}）", EXIT_NOT_FOUND,
                         details={"api": api, "code": code})
+    if code in (12002, 12061):
+        return CliError("COMMENTS_DISABLED", f"评论区不可用: {message}（{api}）", EXIT_NOT_FOUND,
+                        hint="该视频已关闭评论区或评论不可访问",
+                        details={"api": api, "code": code})
     if code in (-101, -403):
         return CliError("AUTH_REQUIRED", f"{message}（{api}）", EXIT_AUTH,
                         hint="运行 `python -m cli auth login` 扫码登录",

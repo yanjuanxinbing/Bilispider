@@ -15,8 +15,10 @@ from downloader import (
     BiliApiError,
     create_session,
     download_file,
+    fetch_comments,
     fetch_subtitle_body,
     fetch_subtitles,
+    fetch_video_brief,
     fetch_video_info,
     get_wbi_keys,
     mux_video_audio,
@@ -179,6 +181,66 @@ async def cmd_search(args):
     }
     if not cookies:
         payload["hint"] = "未登录时搜索可能受风控限制或结果不全，建议 `bili auth login`"
+    return payload
+
+
+# ---------- comment ----------
+
+COMMENT_SORTS = ("hot", "time")
+
+
+async def cmd_comment(args):
+    if args.page < 1:
+        raise CliError("INVALID_INPUT", "page 必须 >= 1", EXIT_USAGE)
+    if not 1 <= args.limit <= 20:
+        raise CliError("INVALID_INPUT", "limit 必须在 1-20 之间", EXIT_USAGE)
+    if args.replies is not None:
+        if not 1 <= args.replies <= 50:
+            raise CliError("INVALID_INPUT", "replies 必须在 1-50 之间", EXIT_USAGE)
+        if args.no_replies:
+            raise CliError("INVALID_INPUT", "不能同时使用 --replies 和 --no-replies", EXIT_USAGE)
+
+    cookies = load_cookies(args.cookie_file)
+    try:
+        async with create_session(cookies) as session:
+            target = await resolve_input(session, args.input)
+            brief = await fetch_video_brief(
+                session, bvid=target.get("bvid"), aid=target.get("aid"),
+            )
+            data = await fetch_comments(
+                session, brief["aid"],
+                sort=args.sort, page=args.page, page_size=args.limit,
+                replies_limit=args.replies or 0,
+                include_replies=not args.no_replies,
+            )
+    except CliError:
+        raise
+    except BiliApiError as e:
+        raise map_bili_error(e)
+    except Exception as e:  # noqa: BLE001
+        if is_network_error(e):
+            raise CliError("NETWORK_ERROR", f"获取评论失败: {e}", EXIT_NETWORK)
+        raise
+
+    comments = data["comments"]
+    payload = {
+        "ok": True,
+        "bvid": brief["bvid"],
+        "aid": brief["aid"],
+        "title": brief["title"],
+        "sort": data["sort"],
+        "page": data["page"],
+        "page_size": data["page_size"],
+        "total": data["total"],
+        "pages": data["pages"],
+        "has_more": bool(data["pages"]) and data["page"] < data["pages"],
+        "results_count": len(comments),
+        "comments": comments,
+    }
+    if data.get("pinned"):
+        payload["pinned"] = data["pinned"]
+    if not cookies:
+        payload["hint"] = "未登录时可能看不到部分评论或受风控限制，建议 `bili auth login`"
     return payload
 
 
@@ -714,6 +776,17 @@ def build_parser():
     p_search.add_argument("--duration", type=int, choices=[0, 1, 2, 3, 4], default=0,
                           help="时长筛选：0 全部 / 1 <10分钟 / 2 10-30分钟 / 3 30-60分钟 / 4 >60分钟")
     p_search.set_defaults(func=cmd_search)
+
+    p_comment = sub.add_parser("comment", parents=[common], help="获取视频评论")
+    p_comment.add_argument("input", help="BV 号、av 号、视频 URL 或 b23.tv 短链")
+    p_comment.add_argument("--page", type=int, default=1, help="评论页码（默认 1，从 1 开始）")
+    p_comment.add_argument("--limit", type=int, default=20, help="每页评论数（1-20，默认 20）")
+    p_comment.add_argument("--sort", choices=COMMENT_SORTS, default="hot",
+                           help="排序：hot 热门 / time 最新")
+    p_comment.add_argument("--replies", type=int, default=None,
+                           help="为每条评论额外拉取前 N 条楼中楼回复（1-50；默认只带接口返回的预览回复）")
+    p_comment.add_argument("--no-replies", action="store_true", help="不输出楼中楼回复")
+    p_comment.set_defaults(func=cmd_comment)
 
     p_sub = sub.add_parser("subtitle", aliases=["subtitles"], parents=[common],
                            help="获取视频字幕（txt/srt/json）")
