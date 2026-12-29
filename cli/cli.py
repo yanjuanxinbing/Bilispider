@@ -15,6 +15,8 @@ from downloader import (
     BiliApiError,
     create_session,
     download_file,
+    fetch_subtitle_body,
+    fetch_subtitles,
     fetch_video_info,
     get_wbi_keys,
     mux_video_audio,
@@ -24,12 +26,14 @@ from downloader import (
 
 from . import __version__
 from .api import (
+    format_subtitles,
     load_video_info,
     map_bili_error,
     quality_list,
     quality_name,
     resolve_input,
     resolve_quality,
+    select_subtitle,
 )
 from .auth import (
     clear_cookies,
@@ -170,6 +174,111 @@ async def cmd_info(args):
     }
     if not cookies:
         result["hint"] = "未登录，可下载清晰度有限；运行 `python -m cli auth login` 扫码登录"
+    return result
+
+
+# ---------- subtitle ----------
+
+async def cmd_subtitle(args):
+    cookies = load_cookies(args.cookie_file)
+    try:
+        async with create_session(cookies) as session:
+            target = await resolve_input(session, args.input)
+            info = await load_video_info(session, target, page=args.page)
+            try:
+                wbi = await get_wbi_keys(session)
+                tracks = await fetch_subtitles(
+                    session, bvid=info["bvid"], aid=info["aid"], cid=info["cid"], wbi=wbi,
+                )
+            except BiliApiError as e:
+                raise map_bili_error(e)
+
+            if args.list:
+                return {
+                    "ok": True,
+                    "bvid": info["bvid"],
+                    "page": info["page"],
+                    "cid": info["cid"],
+                    "title": info["title"],
+                    "part": info["part_title"],
+                    "subtitles": [
+                        {
+                            "lan": t["lan"],
+                            "lan_doc": t["lan_doc"],
+                            "is_ai": t["is_ai"],
+                            "url": t["url"],
+                        }
+                        for t in tracks
+                    ],
+                }
+
+            track = select_subtitle(tracks, args.lang)
+            try:
+                segments = await fetch_subtitle_body(session, track["url"])
+            except BiliApiError as e:
+                raise map_bili_error(e)
+    except CliError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        if is_network_error(e):
+            raise CliError("NETWORK_ERROR", f"获取字幕失败: {e}", EXIT_NETWORK)
+        raise
+
+    if not segments:
+        raise CliError(
+            "NO_SUBTITLE_CONTENT", "字幕内容为空", EXIT_NOT_FOUND,
+            hint="该字幕轨没有内容，可尝试其他语言或下载音频后转写",
+        )
+
+    fmt = args.format
+    formatted = format_subtitles(segments, fmt)
+    if fmt == "json":
+        content = json.dumps(formatted, ensure_ascii=False, indent=2)
+    else:
+        content = formatted
+
+    result = {
+        "ok": True,
+        "bvid": info["bvid"],
+        "page": info["page"],
+        "cid": info["cid"],
+        "title": info["title"],
+        "part": info["part_title"],
+        "lang": track["lan"],
+        "lan_doc": track["lan_doc"],
+        "ai": bool(track.get("is_ai")),
+        "format": fmt,
+        "segments_count": len(segments),
+        "chars": len(content),
+    }
+
+    if args.out:
+        ext = {"txt": "txt", "srt": "srt", "json": "json"}[fmt]
+        out = Path(args.out).expanduser()
+        if args.out.endswith(("/", "\\")) or out.is_dir():
+            base = sanitize_filename(info["title"])
+            if info["pages_count"] > 1:
+                base += f" - P{info['page']}"
+            out = out / f"{base}.{track['lan']}.{ext}"
+        elif not out.suffix:
+            out = out.with_name(out.name + "." + ext)
+        out = out.resolve(strict=False)
+        if out.exists() and not args.force:
+            raise CliError(
+                "FILE_EXISTS", f"目标文件已存在: {out}", EXIT_GENERAL,
+                hint="使用 --force 覆盖，或用 -o 指定其他路径",
+                details={"file": str(out)},
+            )
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(content, encoding="utf-8")
+        result["file"] = str(out)
+    else:
+        if fmt == "json":
+            result["segments"] = formatted
+        elif fmt == "srt":
+            result["content"] = content
+        else:
+            result["text"] = content
     return result
 
 
@@ -333,19 +442,21 @@ async def cmd_auth_login(args):
     try:
         async with create_session(None) as session:
             qr_url, key = await qr_generate(session)
-            qr_file, ascii_art = render_qr_file(qr_url)
+            qr_file, ascii_art, qr_png = render_qr_file(qr_url, png_file=args.qr_png)
             if args.json:
                 emit_line({
                     "event": "qr",
                     "url": qr_url,
                     "qrcode_key": key,
                     "qr_file": str(qr_file),
+                    "qr_png": qr_png,
                     "expires_in": args.timeout,
                 })
             if not quiet and (sys.stderr.isatty() or not args.json):
                 print(ascii_art, file=sys.stderr)
             if not args.json:
-                log(f"请使用 B 站手机客户端扫码登录（{args.timeout}s 内有效），二维码也已保存到 {qr_file}", quiet)
+                png_hint = f"，PNG 二维码: {qr_png}" if qr_png else ""
+                log(f"请使用 B 站手机客户端扫码登录（{args.timeout}s 内有效），二维码已保存到 {qr_file}{png_hint}", quiet)
 
             def on_event(name, payload):
                 if args.json:
@@ -574,6 +685,18 @@ def build_parser():
     p_info.add_argument("--page", type=int, default=None, help="分P 序号（默认取 URL 中的 p 或 1）")
     p_info.set_defaults(func=cmd_info)
 
+    p_sub = sub.add_parser("subtitle", aliases=["subtitles"], parents=[common],
+                           help="获取视频字幕（txt/srt/json）")
+    p_sub.add_argument("input", help="BV 号、av 号、视频 URL 或 b23.tv 短链")
+    p_sub.add_argument("--page", type=int, default=None, help="分P 序号（默认取 URL 中的 p 或 1）")
+    p_sub.add_argument("--lang", default=None, help="字幕语言，如 zh-CN、ai-zh、en-US；默认优先中文")
+    p_sub.add_argument("--format", choices=["txt", "srt", "json"], default="txt",
+                       help="输出格式（默认 txt）")
+    p_sub.add_argument("-o", "--out", default=None, help="写入文件路径或目录")
+    p_sub.add_argument("--list", action="store_true", help="只列出可用字幕轨道")
+    p_sub.add_argument("--force", action="store_true", help="覆盖已存在的输出文件")
+    p_sub.set_defaults(func=cmd_subtitle)
+
     p_dl = sub.add_parser("download", parents=[common], help="下载视频或音频")
     p_dl.add_argument("input", help="BV 号、av 号、视频 URL 或 b23.tv 短链")
     p_dl.add_argument("--page", type=int, default=None, help="分P 序号（默认取 URL 中的 p 或 1）")
@@ -591,6 +714,7 @@ def build_parser():
 
     p_login = auth_sub.add_parser("login", parents=[common], help="扫码登录并保存 Cookie")
     p_login.add_argument("--timeout", type=int, default=180, help="等待扫码超时秒数（默认 180）")
+    p_login.add_argument("--qr-png", default=None, help="PNG 二维码输出路径（默认配置目录/login_qr.png）")
     p_login.add_argument("--quiet", action="store_true", help="不打印二维码和提示")
     p_login.set_defaults(func=cmd_auth_login)
 

@@ -37,7 +37,7 @@ def cookie_file_path(explicit=None):
     env_file = os.environ.get("BILI_COOKIE_FILE")
     if env_file:
         return os.path.abspath(os.path.expanduser(env_file))
-    return cookies_path()
+    return str(cookies_path())
 
 
 def load_cookies(explicit=None):
@@ -162,13 +162,24 @@ def qr_ascii(text):
     return "\n".join("".join("██" if cell else "  " for cell in row) for row in matrix)
 
 
-def render_qr_file(text, qr_file=None, width=64):
+def render_qr_file(text, qr_file=None, png_file=None):
+    """保存 ASCII 二维码和 PNG 二维码，返回 (ascii_path, ascii_art, png_path 或 None)。"""
     ascii_art = qr_ascii(text)
-    path = Path(qr_file) if qr_file else (home() / "login_qr.txt")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ascii_path = Path(qr_file) if qr_file else (home() / "login_qr.txt")
+    ascii_path.parent.mkdir(parents=True, exist_ok=True)
     text_ascii = ascii_art.replace("██", "##").replace("  ", "  ")
-    path.write_text(text_ascii, encoding="utf-8")
-    return path, ascii_art
+    ascii_path.write_text(text_ascii, encoding="utf-8")
+
+    png_out = None
+    try:
+        import qrcode
+        png_path = Path(png_file) if png_file else (ascii_path.parent / "login_qr.png")
+        png_path.parent.mkdir(parents=True, exist_ok=True)
+        qrcode.make(text).save(str(png_path))
+        png_out = str(png_path)
+    except Exception:  # noqa: BLE001
+        png_out = None
+    return ascii_path, ascii_art, png_out
 
 
 async def wait_login(session, qrcode_key, timeout=180, on_event=None, interval=2):

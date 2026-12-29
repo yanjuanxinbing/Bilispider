@@ -16,9 +16,11 @@ bili --help
 
 ```bash
 bili info <url|bv|av> [--page N]
+bili subtitle <url|bv|av> [--page N] [--lang zh-CN|ai-zh|en-US] [--format txt|srt|json]
+                           [-o FILE] [--list] [--force]
 bili download <url|bv|av> [--page N] [--quality best|80|1080p|4k]
                 [--audio-only] [-o DIR|FILE] [--force] [--dry-run] [--quiet]
-bili auth login [--json] [--timeout 180]
+bili auth login [--json] [--timeout 180] [--qr-png PATH]
 bili auth status
 bili auth logout
 bili config get [key]
@@ -33,12 +35,28 @@ bili doctor
 ## 登录（扫码）
 
 ```bash
-python -m cli auth login
+bili auth login
 ```
 
-- 终端会打印二维码（同时保存到 `%APPDATA%/bili-cli/login_qr.txt`），手机 B 站扫码确认后自动保存 Cookie。
-- Agent 场景：`python -m cli auth login --json` 以 NDJSON 输出事件，第一行 `{"event":"qr","url":...,"qr_file":...}`，随后 `scanned`、`success` 或错误 JSON。
+- 终端会打印 ASCII 二维码，同时保存 `%APPDATA%/bili-cli/login_qr.txt` 和可直接发送/展示的
+  图片 `%APPDATA%/bili-cli/login_qr.png`（可用 `--qr-png PATH` 指定路径）。
+- 手机 B 站扫码确认后自动保存 Cookie。
+- Agent 场景：`bili auth login --json` 以 NDJSON 输出事件，第一行包含
+  `{"event":"qr","url":...,"qr_file":...,"qr_png":...}`，随后 `scanned`、`success` 或错误 JSON；
+  可把 `qr_png` 路径直接交给用户扫码。
 - Cookie 存放于 `%APPDATA%/bili-cli/cookies.json`（类 Unix 系统为 `~/.config/bili-cli/`），可用 `BILI_CLI_HOME` 覆盖目录，`BILI_COOKIE_FILE` 覆盖文件，`BILI_COOKIE="SESSDATA=...; bili_jct=..."` 直接传入。
+
+## 字幕
+
+```bash
+bili subtitle BV1GJ411x7h7 --list                    # 查看可用字幕轨道
+bili subtitle BV1GJ411x7h7                           # 默认中文、txt，文本内联在 JSON 的 text 字段
+bili subtitle BV1GJ411x7h7 --lang ai-zh --format srt # 指定语言与格式（txt|srt|json）
+bili subtitle BV1GJ411x7h7 -o subs/                  # 写入文件，结果返回 file 路径
+```
+
+默认语言优先级 `zh-CN → zh-Hans → zh-Hant → ai-zh → 其他中文 → en-US → 任意`；AI 字幕通常需要登录后才可见。
+未指定 `-o` 时按格式内联返回：txt → `text`，srt → `content`，json → `segments`。
 
 ## 输出
 
@@ -78,11 +96,13 @@ B 站风控（HTTP 412、非 JSON 的 HTML 拦截页、API `code=-352/-412`）�
 ## 给 LLM 的工具描述（可直接粘贴）
 
 ```
-bili：Bilibili 视频信息与下载 CLI，输出 JSON（也支持 python -m cli）。
+bili：Bilibili 视频信息、字幕与下载 CLI，输出 JSON（也支持 python -m cli）。
 - 查看视频信息与可用清晰度：bili info "<url|BV>" [--page N]
+- 获取字幕文本：bili subtitle "<url|BV>" [--lang zh-CN|ai-zh|en-US] [--format txt|srt|json] [-o FILE]
+  返回 JSON 的 text/content/segments 或 file 路径；先 --list 查看可用语言。
 - 下载视频（默认最高可用清晰度）：bili download "<url|BV>" --quality best -o "<dir>"
 - 仅下载音频：bili download "<url|BV>" --audio-only -o "<dir>"
-- 需要登录时先运行：bili auth login --json，读取 event=qr 的 url/qr_file 让用户扫码，
+- 需要登录时先运行：bili auth login --json，读取 event=qr 的 url/qr_png/qr_file 让用户扫码，
   等待 event=success 后重试。
 读取 stdout JSON 的 ok/file/error；退出码见 cli/README.md。失败时根据 error.hint 处理；
 error.code=RISK_CONTROL 表示被 B 站风控，建议先登录或更换网络/出口 IP。

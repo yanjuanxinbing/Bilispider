@@ -17,6 +17,7 @@ USER_AGENT = (
 REFERER = "https://www.bilibili.com/"
 VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
 PLAYURL_URL = "https://api.bilibili.com/x/player/wbi/playurl"
+PLAYER_V2_URL = "https://api.bilibili.com/x/player/wbi/v2"
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
 
 MIXIN_KEY_ENC_TAB = [
@@ -254,6 +255,60 @@ async def fetch_video_info(session, bvid=None, aid=None, page=1, wbi=None):
         "qualities": qualities,
         "muxed": muxed,
     }
+
+
+async def fetch_subtitles(session, bvid=None, aid=None, cid=None, wbi=None):
+    """获取视频的字幕轨道列表（含字幕文件 URL）。"""
+    if not cid:
+        raise BiliApiError(-400, "缺少 cid", "字幕")
+    if wbi is None:
+        wbi = await get_wbi_keys(session)
+    params = {"cid": cid}
+    if bvid:
+        params["bvid"] = bvid
+    if aid is not None:
+        params["aid"] = aid
+    data = await get_json(session, PLAYER_V2_URL, params=sign_wbi(params, *wbi), api="字幕")
+    sub = ((data.get("data") or {}).get("subtitle") or {})
+    tracks = []
+    for item in sub.get("subtitles") or []:
+        url = item.get("subtitle_url") or ""
+        if url.startswith("//"):
+            url = "https:" + url
+        elif url and not url.startswith(("http://", "https://")):
+            url = "https://" + url.lstrip("/")
+        lan = item.get("lan") or ""
+        tracks.append({
+            "lan": lan,
+            "lan_doc": item.get("lan_doc") or "",
+            "url": url,
+            "ai_type": item.get("ai_type", 0),
+            "is_ai": bool(item.get("ai_type")) or lan.startswith("ai-"),
+        })
+    return tracks
+
+
+async def fetch_subtitle_body(session, url):
+    """下载字幕 JSON 并标准化为 [{from, to, content}]。"""
+    async with session.get(url) as res:
+        data = await read_json(res, "字幕内容")
+    body = data.get("body") if isinstance(data, dict) else data
+    if not isinstance(body, list):
+        raise BiliApiError(-1, "字幕内容格式异常: 缺少 body 列表", "字幕内容")
+    segments = []
+    for item in body:
+        if not isinstance(item, dict):
+            continue
+        content = item.get("content")
+        if content is None:
+            continue
+        try:
+            start = float(item.get("from") or 0)
+            end = float(item.get("to") or 0)
+        except (TypeError, ValueError):
+            continue
+        segments.append({"from": start, "to": end, "content": str(content)})
+    return segments
 
 
 async def _probe_total(session, url):

@@ -217,6 +217,76 @@ def quality_list(codes):
     return [{"code": c, "name": quality_name(c)} for c in codes]
 
 
+def select_subtitle(tracks, lang=None):
+    usable = [t for t in tracks if t.get("url")]
+    if not usable:
+        raise CliError(
+            "NO_SUBTITLES", "该视频没有可用字幕", EXIT_NOT_FOUND,
+            hint="可能未登录导致 AI 字幕不可见，请先 `bili auth login`；也可用 download --audio-only 下载音频后转写",
+        )
+    if lang:
+        needle = str(lang).strip().lower()
+        exact = [t for t in usable if t["lan"].lower() == needle]
+        if not exact:
+            exact = [t for t in usable if t.get("lan_doc", "").lower() == needle]
+        if not exact:
+            exact = [t for t in usable if t["lan"].lower().startswith(needle)]
+        if not exact:
+            exact = [t for t in usable if needle in t.get("lan_doc", "").lower()]
+        if not exact:
+            options = [{"lan": t["lan"], "lan_doc": t.get("lan_doc", ""), "is_ai": t.get("is_ai", False)} for t in usable]
+            raise CliError(
+                "SUBTITLE_LANG_NOT_FOUND", f"未找到字幕语言: {lang}", EXIT_NOT_FOUND,
+                hint="用 `bili subtitle <input> --list` 查看可用字幕轨道",
+                details={"available": options},
+            )
+        exact.sort(key=lambda t: 1 if t.get("is_ai") else 0)
+        return exact[0]
+
+    for preferred in ("zh-CN", "zh-Hans", "zh-Hant", "ai-zh", "zh-TW"):
+        for track in usable:
+            if track["lan"].lower() == preferred.lower():
+                return track
+    zh = [t for t in usable if t["lan"].lower().startswith("zh")]
+    if zh:
+        zh.sort(key=lambda t: 1 if t.get("is_ai") else 0)
+        return zh[0]
+    for preferred in ("en-US", "en"):
+        for track in usable:
+            if track["lan"].lower() == preferred.lower():
+                return track
+    return usable[0]
+
+
+def _srt_timestamp(seconds):
+    total_ms = max(int(round(float(seconds) * 1000)), 0)
+    hours, rem = divmod(total_ms, 3600000)
+    minutes, rem = divmod(rem, 60000)
+    secs, ms = divmod(rem, 1000)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+def format_subtitles(segments, fmt="txt"):
+    fmt = fmt.lower()
+    if fmt == "json":
+        return list(segments)
+    if fmt == "srt":
+        lines = []
+        for idx, seg in enumerate(segments, 1):
+            content = str(seg.get("content", "")).replace("\r\n", "\n").replace("\r", "\n").strip()
+            lines.append(str(idx))
+            lines.append(f"{_srt_timestamp(seg.get('from', 0))} --> {_srt_timestamp(seg.get('to', 0))}")
+            lines.append(content)
+            lines.append("")
+        return "\n".join(lines)
+    text_lines = []
+    for seg in segments:
+        content = str(seg.get("content", "")).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if content:
+            text_lines.append(content)
+    return "\n".join(text_lines)
+
+
 def resolve_download_dir(config):
     return os_expand(config.get("download_dir") or "")
 

@@ -47,8 +47,9 @@ bili --help
 常用命令：
 
 ```bash
-bili auth login                          # 扫码登录并保存 Cookie
+bili auth login                          # 扫码登录，生成 login_qr.png 并等待确认
 bili info BV1GJ411x7h7                   # 查看视频信息与可用清晰度
+bili subtitle BV1GJ411x7h7 --format srt  # 获取字幕（txt/srt/json，默认中文）
 bili download BV1GJ411x7h7 -o ~/Downloads
 bili download BV1GJ411x7h7 --quality 1080p --audio-only
 bili config set download_dir D:\Videos
