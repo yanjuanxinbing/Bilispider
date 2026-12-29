@@ -585,3 +585,20 @@ def test_search_command_validation(capsys):
 
     assert cli.main(["search", "python", "--page", "0"]) == 2
     capsys.readouterr()
+
+
+def test_format_duration_pads_seconds():
+    assert downloader.format_duration(64) == "1:04"
+    assert downloader.format_duration(225) == "3:45"
+    assert downloader.format_duration(3723) == "1:02:03"
+    assert downloader.format_duration(2398 * 60 + 14) == "39:58:14"
+
+
+def test_search_videos_normalizes_short_duration_text():
+    payload = {"code": 0, "data": {"numResults": 1, "numPages": 1, "result": [
+        {"type": "video", "bvid": "BV1GJ411x7h7", "title": "t", "duration": "1:4"},
+    ]}}
+    session = FakeSession(FakeResponse(json_data=payload))
+    data = asyncio.run(downloader.search_videos(session, "x", wbi=("img", "sub")))
+    assert data["results"][0]["duration_text"] == "1:04"
+    assert data["results"][0]["duration"] == 64

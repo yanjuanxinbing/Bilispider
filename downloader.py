@@ -269,6 +269,16 @@ def _clean_text(value):
     return " ".join(text.split())
 
 
+def format_duration(seconds):
+    """把秒数格式化为 'M:SS' 或 'H:MM:SS'（秒补零）。"""
+    total = max(int(seconds), 0)
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
 def parse_duration_text(text):
     """把 '3:45' / '01:02:03' 转成秒；非法值返回 0。"""
     raw = str(text or "").strip()
@@ -312,7 +322,6 @@ async def search_videos(session, keyword, page=1, page_size=20, order="totalrank
         if item.get("type") not in (None, "video"):
             continue
         bvid = item.get("bvid") or ""
-        duration_text = str(item.get("duration") or "")
         pubdate = item.get("pubdate")
         published_at = None
         if isinstance(pubdate, (int, float)) and pubdate > 0:
@@ -320,14 +329,17 @@ async def search_videos(session, keyword, page=1, page_size=20, order="totalrank
         description = _clean_text(item.get("description") or item.get("desc"))
         if len(description) > 200:
             description = description[:200] + "..."
+        title = _clean_text(item.get("title"))
+        raw_duration_text = str(item.get("duration") or "")
+        duration_seconds = parse_duration_text(raw_duration_text)
         results.append({
             "bvid": bvid,
             "aid": item.get("aid"),
-            "title": _clean_text(item.get("title")),
+            "title": title,
             "author": _clean_text(item.get("author")),
             "mid": item.get("mid"),
-            "duration": parse_duration_text(duration_text),
-            "duration_text": duration_text,
+            "duration": duration_seconds,
+            "duration_text": format_duration(duration_seconds) if duration_seconds or not raw_duration_text else raw_duration_text,
             "play": item.get("play"),
             "danmaku": item.get("danmaku"),
             "favorites": item.get("favorites"),
