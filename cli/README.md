@@ -18,10 +18,10 @@ bili --help
 bili search <关键词> [--page N] [--limit 20] [--order totalrank|click|pubdate|dm|stow]
                        [--duration 0|1|2|3|4]
 bili comment <url|bv|av> [--page 1] [--limit 20] [--sort hot|time]
-                         [--replies N] [--no-replies]
+                         [--replies N] [--no-replies] [--with-location]
 bili info <url|bv|av> [--page N]
 bili subtitle <url|bv|av> [--page N] [--lang zh-CN|ai-zh|en-US] [--format txt|srt|json]
-                           [-o FILE] [--list] [--force]
+                           [-o FILE] [--list] [--force] [--max-chars N]
 bili download <url|bv|av> [--page N] [--quality best|80|1080p|4k]
                 [--audio-only] [-o DIR|FILE] [--force] [--dry-run] [--quiet]
 bili music search <关键词> [--page N] [--limit 20] [--source netease]
@@ -67,9 +67,13 @@ bili search "纪录片" --page 2 --limit 10           # 翻页
 
 参数：`--page`（从 1 开始）、`--limit`（1-50）、`--order`（`totalrank` 综合 / `click` 播放 / `pubdate` 最新 / `dm` 弹幕 / `stow` 收藏）、`--duration`（`0` 全部 / `1` <10分钟 / `2` 10-30分钟 / `3` 30-60分钟 / `4` >60分钟）。
 
-返回 `total`、`pages`、`has_more`、`results_count` 与 `results`，每条包含：
+返回 `total`、`pages`、`has_more`、`total_capped`、`results_count` 与 `results`，每条包含：
 `bvid`、`aid`、`title`（已去除高亮标签）、`author`、`mid`、`duration`（秒）、`duration_text`、`play`、`danmaku`、`favorites`、`like`、`pubdate`（Unix 时间戳）、`published_at`（UTC ISO）、`description`（≤200 字）、`url`。
-可用 `results[].bvid` 直接传给 `info` / `subtitle` / `download`。未登录时搜索可能受风控限制。
+可用 `results[].bvid` 直接传给 `info` / `comment` / `subtitle` / `download`。
+
+- `total_capped: true` 表示 `total` 达到 B 站搜索上限 1000，实际结果可能更多，不能据此认为只有 1000 条。
+- 当返回结果的标题/简介/作者与关键词完全无重合时，会附带 `relevance: "low"` 和 `hint`，说明疑似无相关结果（B 站会返回推荐/无关视频），应换关键词重试。
+- 未登录时搜索可能受风控限制。
 
 ## 评论
 
@@ -80,10 +84,10 @@ bili comment BV1rpWjevEip --replies 5        # 每条评论额外拉取前 5 条
 bili comment BV1rpWjevEip --no-replies       # 不输出楼中楼回复
 ```
 
-参数：`--page`（评论页码，从 1 开始）、`--limit`（1-20，默认 20）、`--sort`（`hot` 热门 / `time` 最新）、`--replies N`（1-50，额外拉取楼中楼回复）、`--no-replies`。输入支持 BV 号、av 号、视频 URL、b23.tv 短链；评论按视频维度获取（忽略分 P）。
+参数：`--page`（评论页码，从 1 开始）、`--limit`（1-20，默认 20）、`--sort`（`hot` 热门 / `time` 最新）、`--replies N`（1-50，额外拉取楼中楼回复）、`--no-replies`、`--with-location`（默认不输出 IP 属地）。输入支持 BV 号、av 号、视频 URL、b23.tv 短链；评论按视频维度获取（忽略分 P）。
 
 返回 `bvid`、`aid`、`title`、`sort`、`page`、`page_size`、`total`、`pages`、`has_more`、`results_count`、`comments`，有置顶评论时额外返回 `pinned`。每条评论包含：
-`rpid`、`root`、`parent`、`author`（`mid`/`name`/`level`）、`message`、`like`、`reply_count`、`ctime`、`published_at`（UTC ISO）、`location`（IP 属地，若有）、`pictures`（配图 URL，若有）、`replies`（楼中楼预览或 `--replies N` 拉取的回复）。
+`rpid`、`root`、`parent`、`author`（`mid`/`name`/`level`）、`message`、`like`、`reply_count`、`ctime`、`published_at`（UTC ISO）、`replies`（楼中楼预览或 `--replies N` 拉取的回复）；加 `--with-location` 时额外包含 `location`（IP 属地），有配图时包含 `pictures`。
 评论区关闭时返回 `COMMENTS_DISABLED`（退出码 4）；风控与登录错误映射同其他 B 站命令。
 
 ## 字幕
@@ -92,11 +96,14 @@ bili comment BV1rpWjevEip --no-replies       # 不输出楼中楼回复
 bili subtitle BV1GJ411x7h7 --list                    # 查看可用字幕轨道
 bili subtitle BV1GJ411x7h7                           # 默认中文、txt，文本内联在 JSON 的 text 字段
 bili subtitle BV1GJ411x7h7 --lang ai-zh --format srt # 指定语言与格式（txt|srt|json）
+bili subtitle BV1GJ411x7h7 --max-chars 2000          # 内联输出最多返回 2000 字（按完整段落截断）
 bili subtitle BV1GJ411x7h7 -o subs/                  # 写入文件，结果返回 file 路径
 ```
 
 默认语言优先级 `zh-CN → zh-Hans → zh-Hant → ai-zh → 其他中文 → en-US → 任意`；AI 字幕通常需要登录后才可见。
 未指定 `-o` 时按格式内联返回：txt → `text`，srt → `content`，json → `segments`。
+内联输出默认截断到 8000 字（`--max-chars 0` 不限制）；发生截断时返回 `truncated: true`、`returned_chars`、`returned_segments_count` 和提示。`-o` 写文件始终保存完整内容，stdout 只返回元数据（含 `truncated: false`）。
+无可用字幕时，已登录用户会得到「该视频确实没有字幕」的提示，未登录时才提示先登录。
 
 ## 音乐（网易云）
 
@@ -168,9 +175,11 @@ bili：Bilibili 视频搜索、信息、字幕与下载 CLI，输出 JSON（也�
   [--duration 0|1|2|3|4]；结果在 results[]，用其中的 bvid 调用 info/subtitle/download。
 - 查看视频信息与可用清晰度：bili info "<url|BV>" [--page N]
 - 获取视频评论：bili comment "<url|BV|av>" [--page N] [--limit 20] [--sort hot|time]
-  [--replies N] [--no-replies]；评论在 comments[]，含 author/message/like/reply_count/replies，置顶在 pinned。
+  [--replies N] [--no-replies] [--with-location]；评论在 comments[]，含 author/message/like/reply_count/replies，置顶在 pinned。
+- 搜索返回 total_capped=true 表示总数达到 B 站上限 1000；relevance=low 表示结果与关键词无重合，疑似无结果。
 - 获取字幕文本：bili subtitle "<url|BV>" [--lang zh-CN|ai-zh|en-US] [--format txt|srt|json] [-o FILE]
-  返回 JSON 的 text/content/segments 或 file 路径；先 --list 查看可用语言。
+  [--max-chars N]；内联输出默认截断到 8000 字（truncated/returned_chars 标识），-o 保存完整；先 --list 查看可用语言。
+  返回 JSON 的 text/content/segments 或 file 路径；无字幕时按登录态给出提示。
 - 下载视频（默认最高可用清晰度）：bili download "<url|BV>" --quality best -o "<dir>"
 - 仅下载音频：bili download "<url|BV>" --audio-only -o "<dir>"
 - 网易云音乐搜索：bili music search "<关键词>" [--limit 20]，用 results[].id 调用 info/download

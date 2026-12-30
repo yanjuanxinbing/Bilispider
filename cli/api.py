@@ -221,12 +221,16 @@ def quality_list(codes):
     return [{"code": c, "name": quality_name(c)} for c in codes]
 
 
-def select_subtitle(tracks, lang=None):
+def select_subtitle(tracks, lang=None, logged_in=False):
     usable = [t for t in tracks if t.get("url")]
     if not usable:
+        if logged_in:
+            hint = "当前已登录，该视频确实没有可用字幕；可下载音频后转写：bili download <input> --audio-only"
+        else:
+            hint = "可能未登录导致 AI 字幕不可见，请先 `bili auth login`；也可用 `bili download <input> --audio-only` 下载音频后转写"
         raise CliError(
             "NO_SUBTITLES", "该视频没有可用字幕", EXIT_NOT_FOUND,
-            hint="可能未登录导致 AI 字幕不可见，请先 `bili auth login`；也可用 download --audio-only 下载音频后转写",
+            hint=hint,
         )
     if lang:
         needle = str(lang).strip().lower()
@@ -268,6 +272,30 @@ def _srt_timestamp(seconds):
     minutes, rem = divmod(rem, 60000)
     secs, ms = divmod(rem, 1000)
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{ms:03d}"
+
+
+DEFAULT_SUBTITLE_MAX_CHARS = 8000
+
+
+def limit_subtitle_segments(segments, max_chars):
+    """按字幕正文总字符数截断（保留完整段落）。返回 (segments, truncated)。"""
+    if not max_chars or max_chars <= 0:
+        return list(segments), False
+    kept = []
+    used = 0
+    for seg in segments:
+        text = str(seg.get("content", ""))
+        remaining = max_chars - used
+        if len(text) <= remaining:
+            kept.append(seg)
+            used += len(text)
+            continue
+        if remaining > 0:
+            trimmed = dict(seg)
+            trimmed["content"] = text[:remaining]
+            kept.append(trimmed)
+        return kept, True
+    return kept, False
 
 
 def format_subtitles(segments, fmt="txt"):

@@ -22,6 +22,7 @@ VIEW_URL = "https://api.bilibili.com/x/web-interface/view"
 PLAYURL_URL = "https://api.bilibili.com/x/player/wbi/playurl"
 PLAYER_V2_URL = "https://api.bilibili.com/x/player/wbi/v2"
 SEARCH_URL = "https://api.bilibili.com/x/web-interface/wbi/search/type"
+SEARCH_TOTAL_CAP = 1000
 REPLY_URL = "https://api.bilibili.com/x/v2/reply"
 REPLY_REPLY_URL = "https://api.bilibili.com/x/v2/reply/reply"
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
@@ -298,6 +299,12 @@ def parse_duration_text(text):
     return seconds
 
 
+def _keyword_tokens(keyword):
+    text = str(keyword or "").lower()
+    tokens = re.findall(r"[0-9a-z]+|[\u4e00-\u9fff]+", text)
+    return tokens or ([text] if text.strip() else [])
+
+
 async def search_videos(session, keyword, page=1, page_size=20, order="totalrank",
                         duration=0, wbi=None):
     """按关键词搜索视频（使用 wbi 搜索接口），返回标准化结果。"""
@@ -351,13 +358,31 @@ async def search_videos(session, keyword, page=1, page_size=20, order="totalrank
             "description": description,
             "url": f"https://www.bilibili.com/video/{bvid}" if bvid else (item.get("arcurl") or ""),
         })
+    try:
+        total = int(payload.get("numResults") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    tokens = _keyword_tokens(keyword)
+    relevant = 0
+    if tokens:
+        for item in results:
+            haystack = " ".join((
+                item.get("title") or "",
+                item.get("description") or "",
+                item.get("author") or "",
+            )).lower()
+            if any(token in haystack for token in tokens):
+                relevant += 1
+    relevance = "low" if results and tokens and relevant == 0 else None
     return {
         "results": results,
-        "total": payload.get("numResults") or 0,
+        "total": total,
         "pages": payload.get("numPages") or 0,
         "page": page,
         "page_size": page_size,
         "order": order,
+        "total_capped": total >= SEARCH_TOTAL_CAP,
+        "relevance": relevance,
     }
 
 
@@ -375,7 +400,7 @@ async def fetch_video_brief(session, bvid=None, aid=None):
     }
 
 
-def _normalize_reply(reply, include_preview=True):
+def _normalize_reply(reply, include_preview=True, include_location=False):
     member = reply.get("member") or {}
     content = reply.get("content") or {}
     level_info = member.get("level_info") or {}
@@ -384,16 +409,16 @@ def _normalize_reply(reply, include_preview=True):
     if isinstance(ctime, (int, float)) and ctime > 0:
         published_at = datetime.fromtimestamp(ctime, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    location = (reply.get("reply_control") or {}).get("location")
-    if isinstance(location, str):
-        location = location.strip()
-        for prefix in ("IP属地：", "IP属地:"):
-            if location.startswith(prefix):
-                location = location[len(prefix):].strip()
-                break
-        location = location or None
-    else:
-        location = None
+    location = None
+    if include_location:
+        raw_location = (reply.get("reply_control") or {}).get("location")
+        if isinstance(raw_location, str):
+            location = raw_location.strip()
+            for prefix in ("IP属地：", "IP属地:"):
+                if location.startswith(prefix):
+                    location = location[len(prefix):].strip()
+                    break
+            location = location or None
 
     message = str(content.get("message") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     pictures = [
@@ -424,7 +449,7 @@ def _normalize_reply(reply, include_preview=True):
         nested = reply.get("replies")
         if isinstance(nested, list):
             item["replies"] = [
-                _normalize_reply(child, include_preview=False)
+                _normalize_reply(child, include_preview=False, include_location=include_location)
                 for child in nested
                 if isinstance(child, dict)
             ]
@@ -443,7 +468,7 @@ def _extract_pinned_reply(payload):
     return None
 
 
-async def fetch_sub_replies(session, aid, root, limit=20):
+async def fetch_sub_replies(session, aid, root, limit=20, include_location=False):
     """拉取某条评论下的回复（最多 limit 条，每页上限 20）。"""
     results = []
     page = 1
@@ -460,7 +485,9 @@ async def fetch_sub_replies(session, aid, root, limit=20):
             break
         for reply in raw_replies:
             if isinstance(reply, dict):
-                results.append(_normalize_reply(reply, include_preview=False))
+                results.append(_normalize_reply(
+                    reply, include_preview=False, include_location=include_location,
+                ))
         if len(raw_replies) < page_size:
             break
         page += 1
@@ -468,7 +495,7 @@ async def fetch_sub_replies(session, aid, root, limit=20):
 
 
 async def fetch_comments(session, aid, sort="hot", page=1, page_size=20,
-                         replies_limit=0, include_replies=True):
+                         replies_limit=0, include_replies=True, include_location=False):
     """获取视频评论（主楼 + 楼中楼预览或指定数量的回复）。"""
     if not aid:
         raise BiliApiError(-400, "缺少 aid", "评论")
@@ -488,7 +515,7 @@ async def fetch_comments(session, aid, sort="hot", page=1, page_size=20,
     pages = (total + page_size - 1) // page_size if total and page_size else 0
 
     comments = [
-        _normalize_reply(reply, include_preview=include_replies)
+        _normalize_reply(reply, include_preview=include_replies, include_location=include_location)
         for reply in raw_replies
         if isinstance(reply, dict)
     ]
@@ -500,11 +527,13 @@ async def fetch_comments(session, aid, sort="hot", page=1, page_size=20,
             if (comment.get("reply_count") or 0) > 0 and comment.get("rpid") is not None:
                 comment["replies"] = await fetch_sub_replies(
                     session, aid, comment["rpid"], limit=replies_limit,
+                    include_location=include_location,
                 )
 
     pinned = _extract_pinned_reply(payload)
     pinned_comment = (
-        _normalize_reply(pinned, include_preview=include_replies) if pinned else None
+        _normalize_reply(pinned, include_preview=include_replies, include_location=include_location)
+        if pinned else None
     )
     if pinned_comment is not None and (replies_limit > 0 or include_replies):
         pinned_comment.setdefault("replies", [])
@@ -612,6 +641,14 @@ async def _download_stream(session, urls, part_path, on_progress):
     raise RuntimeError(f"流式下载失败: {last_error}")
 
 
+def ensure_media_file_mode(path):
+    """下载的媒体文件不应带可执行位，统一设为 0644。"""
+    try:
+        os.chmod(path, 0o644)
+    except OSError:
+        pass
+
+
 async def download_file(session, urls, file_path, callback=None, chunk_size=2 * 1024 * 1024,
                         retries=3, max_parallel=8):
     if isinstance(urls, str):
@@ -629,6 +666,7 @@ async def download_file(session, urls, file_path, callback=None, chunk_size=2 * 
     if not supports_range or not total:
         await _download_stream(session, urls, part_path, callback)
         os.replace(part_path, file_path)
+        ensure_media_file_mode(file_path)
         callback(100)
         return file_path
 
@@ -695,6 +733,7 @@ async def download_file(session, urls, file_path, callback=None, chunk_size=2 * 
         os.close(fd)
         fd = None
         os.replace(part_path, file_path)
+        ensure_media_file_mode(file_path)
         callback(100)
         return file_path
     except Exception as e:
@@ -723,6 +762,7 @@ def mux_video_audio(video_path, audio_path, output_path, ffmpeg="ffmpeg"):
         if proc.returncode != 0:
             raise RuntimeError(f"ffmpeg 合并失败: {(proc.stderr or '').strip()[:500]}")
         os.replace(tmp_output, output_path)
+        ensure_media_file_mode(output_path)
     finally:
         if os.path.exists(tmp_output):
             try:

@@ -29,7 +29,9 @@ from downloader import (
 
 from . import __version__
 from .api import (
+    DEFAULT_SUBTITLE_MAX_CHARS,
     format_subtitles,
+    limit_subtitle_segments,
     load_video_info,
     map_bili_error,
     quality_list,
@@ -176,11 +178,22 @@ async def cmd_search(args):
         "total": data["total"],
         "pages": data["pages"],
         "has_more": bool(data["pages"]) and data["page"] < data["pages"],
+        "total_capped": bool(data.get("total_capped")),
         "results_count": len(results),
         "results": results,
     }
+    hints = []
+    if data.get("relevance") == "low":
+        payload["relevance"] = "low"
+        hints.append(
+            "结果标题/简介与关键词无重合，疑似无相关结果（B 站返回了推荐/无关视频），建议更换关键词"
+        )
+    if not results:
+        hints.append("未找到相关视频，可尝试更换关键词")
     if not cookies:
-        payload["hint"] = "未登录时搜索可能受风控限制或结果不全，建议 `bili auth login`"
+        hints.append("未登录时搜索可能受风控限制或结果不全，建议 `bili auth login`")
+    if hints:
+        payload["hint"] = "；".join(hints)
     return payload
 
 
@@ -212,6 +225,7 @@ async def cmd_comment(args):
                 sort=args.sort, page=args.page, page_size=args.limit,
                 replies_limit=args.replies or 0,
                 include_replies=not args.no_replies,
+                include_location=bool(args.with_location),
             )
     except CliError:
         raise
@@ -247,6 +261,8 @@ async def cmd_comment(args):
 # ---------- subtitle ----------
 
 async def cmd_subtitle(args):
+    if args.max_chars is not None and args.max_chars < 0:
+        raise CliError("INVALID_INPUT", "max-chars 必须 >= 0（0 表示不限制）", EXIT_USAGE)
     cookies = load_cookies(args.cookie_file)
     try:
         async with create_session(cookies) as session:
@@ -279,7 +295,7 @@ async def cmd_subtitle(args):
                     ],
                 }
 
-            track = select_subtitle(tracks, args.lang)
+            track = select_subtitle(tracks, args.lang, logged_in=bool(cookies))
             try:
                 segments = await fetch_subtitle_body(session, track["url"])
             except BiliApiError as e:
@@ -298,11 +314,11 @@ async def cmd_subtitle(args):
         )
 
     fmt = args.format
-    formatted = format_subtitles(segments, fmt)
+    full_formatted = format_subtitles(segments, fmt)
     if fmt == "json":
-        content = json.dumps(formatted, ensure_ascii=False, indent=2)
+        full_content = json.dumps(full_formatted, ensure_ascii=False, indent=2)
     else:
-        content = formatted
+        full_content = full_formatted
 
     result = {
         "ok": True,
@@ -316,7 +332,7 @@ async def cmd_subtitle(args):
         "ai": bool(track.get("is_ai")),
         "format": fmt,
         "segments_count": len(segments),
-        "chars": len(content),
+        "chars": len(full_content),
     }
 
     if args.out:
@@ -337,9 +353,30 @@ async def cmd_subtitle(args):
                 details={"file": str(out)},
             )
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(content, encoding="utf-8")
+        out.write_text(full_content, encoding="utf-8")
         result["file"] = str(out)
+        result["truncated"] = False
     else:
+        max_chars = (
+            args.max_chars if args.max_chars is not None else DEFAULT_SUBTITLE_MAX_CHARS
+        )
+        kept_segments, truncated = limit_subtitle_segments(segments, max_chars)
+        if truncated:
+            formatted = format_subtitles(kept_segments, fmt)
+            if fmt == "json":
+                content = json.dumps(formatted, ensure_ascii=False, indent=2)
+            else:
+                content = formatted
+        else:
+            formatted, content = full_formatted, full_content
+        result["truncated"] = truncated
+        if truncated:
+            result["returned_chars"] = len(content)
+            result["returned_segments_count"] = len(kept_segments)
+            result["hint"] = (
+                f"字幕较长已截断（{len(content)}/{len(full_content)} 字符）；"
+                "用 -o FILE 保存完整字幕，或 --max-chars 0 取消限制"
+            )
         if fmt == "json":
             result["segments"] = formatted
         elif fmt == "srt":
@@ -786,6 +823,8 @@ def build_parser():
     p_comment.add_argument("--replies", type=int, default=None,
                            help="为每条评论额外拉取前 N 条楼中楼回复（1-50；默认只带接口返回的预览回复）")
     p_comment.add_argument("--no-replies", action="store_true", help="不输出楼中楼回复")
+    p_comment.add_argument("--with-location", action="store_true",
+                           help="在评论中包含 IP 属地（默认不输出）")
     p_comment.set_defaults(func=cmd_comment)
 
     p_sub = sub.add_parser("subtitle", aliases=["subtitles"], parents=[common],
@@ -798,6 +837,8 @@ def build_parser():
     p_sub.add_argument("-o", "--out", default=None, help="写入文件路径或目录")
     p_sub.add_argument("--list", action="store_true", help="只列出可用字幕轨道")
     p_sub.add_argument("--force", action="store_true", help="覆盖已存在的输出文件")
+    p_sub.add_argument("--max-chars", type=int, default=None,
+                       help=f"内联输出时字幕正文最大字符数（默认 {DEFAULT_SUBTITLE_MAX_CHARS}，0 表示不限制；-o 写文件始终完整）")
     p_sub.set_defaults(func=cmd_subtitle)
 
     p_dl = sub.add_parser("download", parents=[common], help="下载视频或音频")
