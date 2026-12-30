@@ -3,7 +3,7 @@
 Bilibili 视频/音频下载工具，包含两种用法：
 
 - **桌面版**：Electron 内嵌 B 站页面并注入下载按钮，适合日常手动使用。
-- **CLI 版**：命令行工具，输出 JSON，面向 AI Agent 自动化调用；除 B 站视频/音频/字幕外，也支持网易云音乐搜索与下载。
+- **CLI 版**：命令行工具，输出 JSON，面向 AI Agent 自动化调用；支持 B 站视频/音频/字幕/评论、网易云音乐搜索下载，以及 Pixiv 插画/动图搜索下载。
 
 两者共用同一份下载核心 [downloader.py](downloader.py)。
 
@@ -59,6 +59,9 @@ bili music search "平凡之路 朴树"        # 搜索网易云音乐
 bili music info 28815250                 # 查看歌曲信息与可用音质
 bili music download 28815250 --quality 320
 bili music auth login                    # 网易云扫码登录（VIP/高音质）
+bili pixiv auth login                    # Pixiv OAuth 登录（生成链接/二维码，再 --code 完成）
+bili pixiv search "初音ミク" --limit 5   # 搜索 Pixiv 作品
+bili pixiv download 153932712 --quality original
 bili doctor                              # 环境自检（未通过时退出码非 0）
 ```
 

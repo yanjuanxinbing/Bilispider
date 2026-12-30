@@ -9,6 +9,8 @@ DEFAULT_CONFIG = {
     "ffmpeg": None,
     "music_source": "netease",
     "music_quality": "best",
+    "pixiv_quality": "original",
+    "pixiv_ugoira_format": "gif",
 }
 
 

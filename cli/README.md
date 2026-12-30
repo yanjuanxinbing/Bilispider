@@ -31,6 +31,16 @@ bili music download <id|url> [--quality best|128|192|320|flac]
 bili music auth login [--json] [--timeout 180] [--qr-png PATH]
 bili music auth status
 bili music auth logout
+bili pixiv search <关键词> [--page 1] [--limit 20] [--type illust|manga|ugoira|all]
+                           [--sort date_desc|date_asc|popular_desc]
+                           [--r18 hide|show|only] [--min-width N] [--min-height N]
+bili pixiv info <id|url>
+bili pixiv download <id|url> [--pages all|1,3-5] [--quality original|regular|small|thumb]
+                             [--ugoira-format gif|webp|mp4|zip]
+                             [-o DIR|FILE] [--force] [--dry-run] [--quiet]
+bili pixiv auth login [--code <URL|code>] [--qr-png PATH] [--quiet]
+bili pixiv auth status
+bili pixiv auth logout
 bili auth login [--json] [--timeout 180] [--qr-png PATH]
 bili auth status
 bili auth logout
@@ -128,6 +138,29 @@ bili music auth logout
 - 返回：搜索/详情/下载均为 JSON；搜索 `results[]` 含 `id`、`title`、`artists`、`artist_names`、`album`、`cover`、`duration`、`duration_text`、`fee`、`vip`、`url`；下载结果含 `file`、`size`、`quality`（`code`/`bitrate`/`level`/`name`/`ext`）、`elapsed`。
 - 风控/限流（HTTP 403/412/429、非 JSON 响应、API `-447/-460/-462`，以及扫码登录 `8821` 行为验证）映射为 `RISK_CONTROL`（退出码 5）。
 
+## Pixiv
+
+```bash
+bili pixiv auth login                          # 生成 OAuth PKCE 登录链接/二维码
+bili pixiv auth login --code 'pixiv://account/login?code=...'   # 回填跳转 URL 或 code
+bili pixiv auth status
+bili pixiv auth logout
+bili pixiv search "初音ミク" --limit 5          # 默认最近发布；过滤均是可选项
+bili pixiv search "猫" --type manga --sort popular_desc --r18 show --min-width 2000
+bili pixiv info 153932712
+bili pixiv download 153932712 --quality original --pages 1,3-5
+bili pixiv download 153933006 --ugoira-format gif
+```
+
+- 搜索过滤：`--type illust（默认）|manga|ugoira|all`、`--sort date_desc（默认）|date_asc|popular_desc`、`--r18 hide（默认）|show|only`、`--min-width`/`--min-height`；`--page` 从 1 开始，`--limit` 1-30。过滤在接口返回的当页结果上执行。App API 不提供精确总数，返回 `has_more` 和 `next_offset`，不伪造 `total`。
+- 输入：作品 ID、`pixiv:<id>`、`https://www.pixiv.net/artworks/<id>`（含 `/en/`、旧版 `member_illust.php?illust_id=`）；只解析 pixiv.net 域名。
+- 下载默认存到 `<download_dir>/pixiv/`，文件名为 `{画师} - {标题} [{id}]_p{n}.{ext}`（n 从 1 开始）；`--quality original（默认）|regular|small|thumb`。
+- 动图（ugoira）：`--ugoira-format gif（默认）|webp|mp4|zip`；gif/webp/mp4 需要 ffmpeg（解帧后按帧延迟转换），`zip` 保存原始压缩包。动图忽略 `--quality`。
+- 多页作品 `-o` 必须是目录；单页/动图 `-o` 可为文件路径（扩展名按实际格式修正）；已存在文件需 `--force`；`--dry-run` 返回计划文件列表。
+- 权限与登录：App API 的搜索/详情/下载都需要登录。`auth login` 第一步生成登录 URL 与 `%APPDATA%/bili-cli/pixiv/pixiv_login_qr.png`，并保存 10 分钟有效的 pending 状态；浏览器登录后把跳转的 `pixiv://account/login?code=...` 或 code 传给 `--code`（code 约 30 秒内有效，建议在终端直接执行 `--code` 命令）。token 存于 `%APPDATA%/bili-cli/pixiv/tokens.json`（0600），可用 `PIXIV_TOKEN_FILE` 覆盖；过期自动用 refresh_token 刷新。token 只发给 API 域名，图片 CDN 使用独立无认证会话并带 `Referer: https://www.pixiv.net/`。
+- 所有请求遵循 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`。图片可通过 `--dry-run` 预览路径；下载文件权限统一设为 0644。
+- 错误码：`AUTH_REQUIRED`（3）、`PIXIV_NOT_FOUND`（4）、`ACCESS_DENIED`（4）、`PAGE_OUT_OF_RANGE`（4）、`QUALITY_UNAVAILABLE`（4）、`PREMIUM_REQUIRED`（4，如 popular_desc 排序需要会员）、`RATE_LIMITED`（5）、`RISK_CONTROL`（5）、`UGOIRA_CONVERT_FAILED`（6）、`FFMPEG_NOT_FOUND`（1）。
+
 ## 输出
 
 成功：
@@ -152,9 +185,9 @@ bili music auth logout
 | 1 | 一般错误 / 文件已存在 / `doctor` 自检未通过 |
 | 2 | 参数错误 |
 | 3 | 需要登录 / 登录失效 / 二维码超时或过期 |
-| 4 | 视频/歌曲不存在、清晰度或音质不可用 |
+| 4 | 视频/歌曲/作品不存在、清晰度或音质不可用 |
 | 5 | 网络或 API 错误（含 `RISK_CONTROL` 风控/限流） |
-| 6 | 下载/合并失败 |
+| 6 | 下载/合并/动图转换失败 |
 
 B 站或网易云风控（HTTP 412/403/429、非 JSON 的 HTML 拦截页、API 风控码）会映射为
 `error.code = "RISK_CONTROL"`，`error.hint` 提示先登录或更换网络/出口 IP，退出码 5。
@@ -165,7 +198,7 @@ B 站或网易云风控（HTTP 412/403/429、非 JSON 的 HTML 拦截页、API �
 ## 配置
 
 `config set` 支持：`download_dir`（默认 `~/Downloads`）、`quality`（默认 `best`）、`ffmpeg`（默认按 `FFMPEG_PATH` → `PATH` → 仓库内 `ffmpeg.exe` 查找）、
-`music_source`（默认 `netease`）、`music_quality`（默认 `best`）。
+`music_source`（默认 `netease`）、`music_quality`（默认 `best`）、`pixiv_quality`（默认 `original`，可选 `regular`/`small`/`thumb`）、`pixiv_ugoira_format`（默认 `gif`，可选 `webp`/`mp4`/`zip`）。
 
 ## 给 LLM 的工具描述（可直接粘贴）
 
@@ -189,6 +222,13 @@ bili：Bilibili 视频搜索、信息、字幕与下载 CLI，输出 JSON（也�
   等待 event=success 后重试；VIP 歌曲返回 error.code=VIP_REQUIRED（退出码 3）。
 - 需要登录时先运行：bili auth login --json，读取 event=qr 的 url/qr_png/qr_file 让用户扫码，
   等待 event=success 后重试。
+- Pixiv 搜索：bili pixiv search "<关键词>" [--limit 20] [--type illust|manga|ugoira|all]
+  [--sort date_desc|date_asc|popular_desc] [--r18 hide|show|only] [--min-width N] [--min-height N]；
+  结果在 results[]，用 id 调用 info/download。
+- Pixiv 详情/下载：bili pixiv info "<id|url>"；bili pixiv download "<id|url>"
+  [--pages all|1,3-5] [--quality original|regular|small|thumb] [--ugoira-format gif|webp|mp4|zip] -o DIR
+- Pixiv 需要登录：bili pixiv auth login 生成 url/qr_png（用户浏览器打开或扫码），
+  登录后把跳转的 pixiv://account/login?code=... 传给 bili pixiv auth login --code '<...>'（code 约 30 秒有效）。
 读取 stdout JSON 的 ok/file/error；退出码见 cli/README.md。失败时根据 error.hint 处理；
 error.code=RISK_CONTROL 表示被 B 站风控，建议先登录或更换网络/出口 IP。
 ```

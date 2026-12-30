@@ -66,6 +66,7 @@ from .errors import (
 )
 from .music.commands import add_music_parser
 from .output import Progress, emit, emit_line, log
+from .pixiv.commands import add_pixiv_parser
 
 QUALITY_DEFAULT_HELP = "best 或清晰度码/别名，如 80、1080p、4k"
 
@@ -643,7 +644,10 @@ async def cmd_auth_logout(args):
 
 # ---------- config ----------
 
-CONFIG_KEYS = ("download_dir", "quality", "ffmpeg", "music_source", "music_quality")
+CONFIG_KEYS = (
+    "download_dir", "quality", "ffmpeg", "music_source", "music_quality",
+    "pixiv_quality", "pixiv_ugoira_format",
+)
 
 
 async def cmd_config_get(args):
@@ -693,6 +697,12 @@ async def cmd_config_set(args):
         from .music.base import parse_quality
         parse_quality(value)
         value = str(value).strip()
+    elif args.key == "pixiv_quality":
+        from .pixiv.download import parse_quality
+        value = parse_quality(value)
+    elif args.key == "pixiv_ugoira_format":
+        from .pixiv.download import parse_ugoira_format
+        value = parse_ugoira_format(value)
     cfg = load_config()
     cfg[args.key] = value
     path = save_config(cfg)
@@ -792,7 +802,7 @@ def build_parser():
     common.add_argument("--json", action="store_true", help="输出 JSON（始终为 JSON，此参数为兼容保留）")
     common.add_argument("--cookie-file", default=None, help="指定 cookies.json 路径（也可用 BILI_COOKIE_FILE）")
 
-    parser = JsonArgumentParser(prog="bili", description="Bilibili 视频/音频下载 CLI（面向 AI agent）")
+    parser = JsonArgumentParser(prog="bili", description="视频/音频/字幕/评论/音乐/Pixiv 下载 CLI（面向 AI agent）")
     parser.add_argument("--version", action="version", version=f"bili {__version__}")
     parser.add_argument("--debug", action="store_true", help="出错时输出堆栈到 stderr")
     parser.add_argument("--cookie-file", dest="cookie_file_global", default=None, help=argparse.SUPPRESS)
@@ -854,6 +864,8 @@ def build_parser():
     p_dl.set_defaults(func=cmd_download)
 
     add_music_parser(sub)
+
+    add_pixiv_parser(sub)
 
     p_auth = sub.add_parser("auth", help="登录态管理")
     auth_sub = p_auth.add_subparsers(dest="auth_command", required=True, parser_class=JsonArgumentParser)

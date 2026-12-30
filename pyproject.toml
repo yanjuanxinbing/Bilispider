@@ -18,4 +18,4 @@ bili = "cli.cli:main"
 
 [tool.setuptools]
 py-modules = ["downloader"]
-packages = ["cli", "cli.music"]
+packages = ["cli", "cli.music", "cli.pixiv"]
